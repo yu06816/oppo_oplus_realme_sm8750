@@ -114,7 +114,16 @@ def patch_bbg(c):
             "BBG kernel_compat.h NULL guard",
         )
     write_lf(hpath, ht)
-    print("patch_kernel.py: Baseband-guard installed, 6.18 blkdev compat applied, added to CONFIG_LSM defaults")
+
+    # BBG's sources have non-static helpers without prototypes (warnings treated as errors by GKI's -Werror).
+    # Scope -Wno-error strictly to BBG's own two kbuild Makefiles (kernel and vendor flags untouched).
+    for mk_rel in ("Makefile", os.path.join("tracing", "Makefile")):
+        mp = os.path.join(c, "Baseband-guard", mk_rel)
+        mt = read_lf(mp)
+        if "# k618-bbg: local -Wno-error" not in mt:
+            mt = mt.rstrip("\n") + "\n\n# k618-bbg: local -Wno-error\nccflags-y += -Wno-error\n"
+            write_lf(mp, mt)
+    print("patch_kernel.py: Baseband-guard installed, 6.18 compat applied, added to CONFIG_LSM defaults")
 
 
 def patch_droidspaces_pid(c):
