@@ -258,6 +258,15 @@ def patch_evdi(c):
         raise SystemExit("patch_kernel.py: EVDI 6.18 vm_flags/refcount fix anchors missing")
     write_lf(gem_p, gem)
 
+    # Linux 6.12+ removed DRM_UNLOCKED flag (DRM ioctls are unlocked by default; flags only carry DRM_AUTH/DRM_MASTER/etc.)
+    old_iofl = "#define EVDI_IOCTL_FLAGS (DRM_UNLOCKED | DRM_RENDER_ALLOW)"
+    if old_iofl in drv:
+        drv = replace_once(drv, old_iofl, "#define EVDI_IOCTL_FLAGS (DRM_RENDER_ALLOW)", "EVDI_IOCTL_FLAGS no DRM_UNLOCKED")
+        write_lf(drv_p, drv)
+    elif "DRM_UNLOCKED" in drv:
+        drv = drv.replace("DRM_UNLOCKED | ", "").replace(" | DRM_UNLOCKED", "").replace("DRM_UNLOCKED", "0")
+        write_lf(drv_p, drv)
+
     # 6.18 DRM helper signature updates: mode_valid takes const mode; fb_create gained format_info *info
     conn_p = os.path.join(evdi_dir, "evdi_connector.c")
     conn = read_lf(conn_p)

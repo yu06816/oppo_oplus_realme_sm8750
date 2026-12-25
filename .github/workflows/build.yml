@@ -420,7 +420,7 @@ jobs:
         source ./meta.env
         TIME_FORM=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')
         TAG_TIME=$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')
-        REF_SLUG=$(echo "$UP_REF" | tr -c 'a-zA-Z0-9._-' '_')
+        REF_SLUG=$(printf '%s' "$UP_REF" | tr -c 'a-zA-Z0-9._-' '_')
         TAG="OP13-6.18-${REF_SLUG}-${TAG_TIME}"
         TITLE="一加13 6.18内核 | ${UP_REF} | ${KSU_LABEL} | ${REL_VER}"
 
