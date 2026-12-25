@@ -258,6 +258,57 @@ def patch_evdi(c):
         raise SystemExit("patch_kernel.py: EVDI 6.18 vm_flags/refcount fix anchors missing")
     write_lf(gem_p, gem)
 
+    # 6.18 DRM helper signature updates: mode_valid takes const mode; fb_create gained format_info *info
+    conn_p = os.path.join(evdi_dir, "evdi_connector.c")
+    conn = read_lf(conn_p)
+    pat_mv = r"(evdi_connector_mode_valid\(\s*struct drm_connector \*connector,\s*)struct drm_display_mode \*mode\)"
+    conn_new, n_mv = re.subn(pat_mv, r"\1const struct drm_display_mode *mode)", conn)
+    if n_mv == 1:
+        write_lf(conn_p, conn_new)
+    elif "evdi_connector_mode_valid" in conn and "const struct drm_display_mode *mode" in conn:
+        pass
+    else:
+        raise SystemExit("patch_kernel.py: EVDI mode_valid signature anchor not found")
+
+    pat_fb = r"(evdi_fb_user_fb_create\(\s*struct drm_device \*dev,\s*struct drm_file \*file,\s*)(const struct drm_mode_fb_cmd2 \*mode_cmd)"
+    for fb_rel in ("evdi_drv.h", "evdi_fb.c"):
+        fp = os.path.join(evdi_dir, fb_rel)
+        ft = read_lf(fp)
+        ft_new, n_fb = re.subn(pat_fb, r"\1const struct drm_format_info *info, \2", ft)
+        if n_fb == 1:
+            write_lf(fp, ft_new)
+        elif "const struct drm_format_info *info," in ft:
+            pass
+        else:
+            raise SystemExit(f"patch_kernel.py: EVDI fb_create signature anchor not found in {fb_rel}")
+
+    # Linux 6.11+ platform_driver.remove returns void instead of int
+    rm_sig = "static int evdi_platform_remove(struct platform_device *pdev)"
+    if rm_sig in drv:
+        drv = replace_once(drv, rm_sig, "static void evdi_platform_remove(struct platform_device *pdev)", "platform_remove void sig")
+        fi = drv.find("static void evdi_platform_remove(struct platform_device *pdev)")
+        fb_open = drv.find("{", fi)
+        depth = 0
+        fj = fb_open
+        while fj < len(drv):
+            if drv[fj] == "{":
+                depth += 1
+            elif drv[fj] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            fj += 1
+        fbody = drv[fi:fj]
+        if "\n\treturn 0;\n" not in fbody or fbody.count("return") != 1:
+            raise SystemExit("patch_kernel.py: unexpected return statements in evdi_platform_remove")
+        fbody_new = fbody.replace("\n\treturn 0;\n", "\n", 1)
+        drv = drv[:fi] + fbody_new + drv[fj:]
+        write_lf(drv_p, drv)
+    elif "static void evdi_platform_remove(struct platform_device *pdev)" in drv:
+        pass
+    else:
+        raise SystemExit("patch_kernel.py: evdi_platform_remove anchor not found")
+
     mk_p = os.path.join(evdi_dir, "Makefile")
     mk = read_lf(mk_p)
     if "-Wno-error" not in mk:
