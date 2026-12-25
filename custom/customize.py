@@ -120,39 +120,9 @@ def main():
         raise SystemExit("customize.py: kernel.release grep anchor missing in build_gki.sh")
     write_lf(p_gki, gki)
 
-    # 4. scripts/build_bootimg.sh: KPM patch after relink and CRC verification, before mkbootimg
-    p_bi = os.path.join(root, "scripts", "build_bootimg.sh")
-    bi = read_lf(p_bi)
-    bi_anchor = (
-        '\tpython3 "$ROOT/src/mkbootimg/mkbootimg.py" --header_version 4 --kernel "$O/arch/arm64/boot/Image" \\\n'
-        '\t\t--cmdline "$CMDLINE" -o "$2"'
-    )
-    if "# custom-6.18 kpm-patch" not in bi:
-        kpm_block = (
-            '\t# custom-6.18 kpm-patch: patch relinked Image (driver layer embedded) before packing boot-full.img\n'
-            '\tif [ "${OP13_KPM_ENABLE:-0}" = 1 ]; then\n'
-            '\t\tKPM_DIR="$ROOT/out/kpm"\n'
-            '\t\tmkdir -p "$KPM_DIR"\n'
-            '\t\tif [ ! -x "$KPM_DIR/kptools-linux" ]; then\n'
-            '\t\t\tcurl -fSL --retry 3 https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux -o "$KPM_DIR/kptools-linux"\n'
-            '\t\t\tchmod +x "$KPM_DIR/kptools-linux"\n'
-            '\t\tfi\n'
-            '\t\tif [ ! -f "$KPM_DIR/kpimg-linux" ]; then\n'
-            '\t\t\tcurl -fSL --retry 3 https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux -o "$KPM_DIR/kpimg-linux"\n'
-            '\t\tfi\n'
-            '\t\techo "KPM: patching relinked Image with kpimg..."\n'
-            '\t\t"$KPM_DIR/kptools-linux" -p -i "$O/arch/arm64/boot/Image" -k "$KPM_DIR/kpimg-linux" -o "$KPM_DIR/Image.kpm" || { echo "KPM: kptools failed"; exit 1; }\n'
-            '\t\t[ -s "$KPM_DIR/Image.kpm" ] || { echo "KPM: output Image.kpm is empty"; exit 1; }\n'
-            '\t\tcp -f "$KPM_DIR/Image.kpm" "$O/arch/arm64/boot/Image"\n'
-            '\t\techo "KPM: Image patched ($(stat -c %s "$O/arch/arm64/boot/Image") bytes)"\n'
-            '\tfi\n'
-        )
-        bi = replace_once(bi, bi_anchor, kpm_block + bi_anchor, "bootimg kpm hook")
-    write_lf(p_bi, bi)
-
     print(
         f"customize.py: OK (ksu_type={ksu_type}, KNAME={kname}); hooks installed in "
-        "prep_common.sh, config_gki.sh, build_gki.sh, build_bootimg.sh"
+        "prep_common.sh, config_gki.sh, build_gki.sh (build_bootimg.sh kept verbatim)"
     )
 
 

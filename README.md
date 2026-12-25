@@ -44,11 +44,11 @@
   - **ADIOS** 默认 IO 调度器、**BBRv3 + fq** 默认 TCP 拥塞控制（另含 CAKE/ETS）、**NEON 加速 LZ4**、f2fs ATGC 与 GC 调优。
   - **网络功能增强已默认内置**（`ipset`、`NETFILTER_XT_SET`、`addrtype`、IPv6 NAT/MASQUERADE、TTL/HL 修改等），本仓库额外将 `IP_SET_MAX` 提到 `65534`，并在 `/proc/config.gz` 中隐藏 `CONFIG_IP6_NF_NAT=y` 以避免部分 ROM 弹出「您的设备内部出现了问题」VINTF 提示。
   - 6.6 老脚本里的 Brutal 拥塞控制非主线算法，6.18 不再附带；`rekernel` 依赖一加 OKI 6.6 源码专有代码，ACK 6.18 中不存在，故一并去除。
+  - **KPM（KPatch-Next）6.18 暂不支持，故不提供 `kpm_enable` 开关**：经实测，KPatch-Next 最新发布版 `0.13.5-2`（2026-01-20，内核适配止于 6.12）无法处理本 6.18.70 内核镜像（符号校验/重定位表查找失败）；根本原因是 Linux 6.18 把 `memblock_reserve` 改成了 `static __always_inline` 内联包装（真实实体符号改为 `__memblock_reserve`），而 KPatch-Next 的 `kptools` 和**设备端运行的 `kpimg` 本身**（`kernel/base/map.c`）都硬编码按 `"memblock_reserve"` 名字查找符号。因此即便绕过编译工具校验，开机时 `kpimg` 找不到符号也无法正常工作。需等待 KPatch-Next 上游完成 6.18 适配后再评估加入。
 
 ### 本仓库可选开关（云端 Run workflow 时可勾选）
 
 - **防格基带保护 `baseband_guard`**（默认开启）：集成 `cctv18/Baseband-guard`（LSM 模块，已适配 6.18 的 `cred_security_struct` 等接口），阻止恶意脚本/程序对非白名单分区执行写入、`BLKDISCARD`/`BLKZEROOUT` 等破坏性 ioctl。默认放行 `boot`/`init_boot`（不影响 Kernel Flasher 刷内核），保护 `dtbo`、`vendor_boot`、`vbmeta`、`userdata`、`metadata`、`recovery` 等。
-- **KPM `kpm_enable`**（默认关闭，实验性）：在内核完成驱动层 initramfs 重链接、打包 `boot-full.img` 之前，用 KPatch-Next 的 `kptools` 将 `kpimg` 修补进内核 `Image`，再自动经 AnyKernel3 打包与双镜像自测。Release 会附带 `kpn.zip` 附件。`perf=true` 时 kCFI 已关闭，有利于底层钩子兼容，但真机稳定性仍需自行测试。
 - **Droidspaces 容器 `droidspaces_enable`**（默认 `false`）：
   - `standard`：开启 `PID_NS`、`USER_NS`、`IPC_NS`、`SYSVIPC`（`IP_SET_MAX` 同步放大）、`POSIX_MQUEUE` 与 `NTSync`，并向 6.18 `kernel/pid.c` 移植 `oplus_bsp_midas` 容器 PID 查找哨兵保护（防止容器内 PID 查找返回 NULL 导致 `midas` 崩溃）。6.18 所有模块均由本仓库重编，无需 6.6 时代的 KABI `sysvipc` 补丁。
   - `extend`：在 `standard` 基础上额外开启虚拟蓝牙 HCI（`BT_HCIVHCI`）与 **Lindroid EVDI** 虚拟显示驱动（已做 6.18 DRM API 兼容适配；6.18 下仍属实验性，若上游 EVDI 源码出现新接口冲突，工作流会在编译阶段明确报错而非静默丢驱动，可退回 `standard`）。
@@ -68,7 +68,7 @@
    - 任何关键阶段失败都会导致工作流失败，**不会发布不完整的 Release**。
 6. 全部通过后自动在 **Releases** 发布新版本（tag 以 `OP13-6.18-` 开头）：
    - **主刷机包**：`AnyKernel3_...zip`
-   - **溯源与调试附件**：`kernel.config`（完整内核配置）、`pins.lock`（每个源码输入的精确 commit）、`ksu-info.txt`（内置 KSU 版本信息）；开启 KPM 时附 `kpn.zip`。
+   - **溯源与调试附件**：`kernel.config`（完整内核配置）、`pins.lock`（每个源码输入的精确 commit）、`ksu-info.txt`（内置 KSU 版本信息）。
    - 编译日志、模块文件列表等在 Actions 运行页的 **Artifacts**（`op13-618-debug-...`）中提供下载，保留 14 天。
 
 ### 构建参数一览
@@ -77,7 +77,6 @@
 | --- | --- | --- |
 | `ksu_type` | `ksu`（官方原版 tiann/KernelSU，最稳）/ `bakasu`（BakaSU）/ `ksunext`（KernelSU-Next 官方 `dev`）/ `none`（不内置 KSU） | `ksu` |
 | `baseband_guard` | 是否启用防格基带保护（BBG） | `true` |
-| `kpm_enable` | 是否启用 KPM（KPatch-Next）并附 `kpn.zip` | `false` |
 | `droidspaces_enable` | `false` / `standard` / `extend` | `false` |
 | `kernel_suffix` | 自定义内核版本后缀（作为 `LOCALVERSION` 替换默认的 `-palaziks.ShiftPorts`，仅限字母数字 `._-`） | 空（用上游默认） |
 | `upstream_ref` | 临时指定上游 `palazik/op13_kernel_6.18` 的 tag（如 `test-100`）、分支（如 `main`）或 commit；留空则读取根目录 `UPSTREAM_REF` 文件 | 空（读文件，当前 `test-99`） |
@@ -137,7 +136,7 @@
 
 - **待机耗电高于 6.6**：目前测试息屏电流约 70–90 mA（官方 6.6 同 Wi-Fi 下约 47 mA）。上游 issue #5 分析 SoC 未进入 `aosd`/`cxsd`/`ddr` 最深睡眠；`test-98`/`test-99` 已把部分 6.18 电源默认值改回 6.6（`fw_devlink=on` 等），实际改善幅度待真机测量。
 - **CoreSight 日志刷屏**：运行中 `funnel_runtime_suspend` 可能频繁打印 `qdss already disabled` / `qdss already unprepared` 到内核日志（上游 issue #5，正在跟进修复）。
-- 可选扩展（KPM、Droidspaces `extend` 的 EVDI、memcomp、各非默认 KSU 分支）属于在 6.18 移植底座上的额外组合，虽然工作流会严格校验**编译与配置生效**并做 AK3 刷写自测，但**真机开机、稳定性、隐藏效果需刷入者自行实测**；默认配置（官方 `ksu` + 上游默认底座）是上游验证最充分的路径。
+- 可选扩展（BBG 防格基带、Droidspaces `standard`/`extend` 的 EVDI、memcomp、各非默认 KSU 分支）属于在 6.18 移植底座上的额外组合，虽然工作流会严格校验**编译与配置生效**并做 AK3 刷写自测，但**真机开机、稳定性、隐藏效果需刷入者自行实测**；默认配置（官方 `ksu` + 上游默认底座）是上游验证最充分的路径。
 
 ---
 
@@ -147,7 +146,7 @@
 ├── UPSTREAM_REF                  # 默认上游版本（纯文本一行，如 test-99），同步 PR 只需改这一行
 ├── LICENSE                       # GPL-2.0（内核及相关开源组件许可证）
 ├── custom/                       # 我们的全部定制逻辑（构建时复制到上游目录注入）
-│   ├── customize.py              # 用唯一锚点往上游 prep_common/config_gki/build_gki/build_bootimg 脚本注入钩子
+│   ├── customize.py              # 用唯一锚点往上游 prep_common/config_gki/build_gki 脚本注入钩子（不动 build_bootimg.sh）
 │   ├── setup_ksu.sh              # fetch.sh 后替换/选择内置 KernelSU 源码（ksu/bakasu/ksunext/none），更新 pins.lock
 │   ├── extra_prep.sh             # 在 prep_common.sh 末尾调用 patch_kernel.py（避开上游 perf_tune.py 冲突）
 │   ├── patch_kernel.py           # BBG 安装与 CONFIG_LSM 修改、Droidspaces pid.c/EVDI 移植、config.gz 显示隐藏
@@ -163,6 +162,8 @@
 
 这种轻壳结构的好处是：**上游 palazik 仓库源码和它的构建脚本不进本仓库 git 历史**，每次构建时拉取指定 `UPSTREAM_REF` 后实时套用 `custom/` 钩子。因此上游日常迭代（修复 bug、升级 6.18 小版本、新增调优）不会产生 git 合并冲突；一旦上游改动导致我们的钩子锚点失效，`customize.py` 会在构建开始的前几秒明确报错中止，绝不会带病编译或静默跳过功能。
 
+另一个工程细节：上游构建目录固定使用短路径 **`/tmp/op13`**（而非仓库默认的长工作目录嵌套路径）。因为 `qca_cld3_peach_v2` 等 qcacld Wi-Fi 驱动单个编译命令带有数百个 `-I` 路径，默认工作区路径过长会导致编译命令超过 Linux 单参数 128 KB 上限（`/bin/sh: Argument list too long`），短路径可彻底避免该问题。
+
 ---
 
 ## 鸣谢与许可证
@@ -170,7 +171,7 @@
 - 核心 6.18 移植：[palazik/op13_kernel_6.18](https://github.com/palazik/op13_kernel_6.18)
 - 移植基础与性能调优：[JiaqiLi404/android_kernel_618_for_sm8550](https://github.com/JiaqiLi404/android_kernel_618_for_sm8550)、[walunt236/op13_kernel_6.18](https://github.com/walunt236/op13_kernel_6.18)、[JlANBA/op13_kernel_6.18](https://github.com/JlANBA/op13_kernel_6.18) 与 Shaosu 的 [HMBird II 6.18](https://github.com/JlANBA/op13_hmbird_II_6.18)
 - 内核与驱动源码：[Google ACK](https://android.googlesource.com/kernel/common)、[OnePlusOSS](https://github.com/OnePlusOSS)
-- Root / 隐藏 / 扩展组件：[tiann/KernelSU](https://github.com/tiann/KernelSU)、[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)、[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)、[maxsteeel/nomount](https://github.com/maxsteeel/nomount)、[aerath-stuff/fgetpriority](https://github.com/aerath-stuff/fgetpriority)、[cctv18/Baseband-guard](https://github.com/cctv18/Baseband-guard)、[KernelSU-Next/KPatch-Next](https://github.com/KernelSU-Next/KPatch-Next)、Lindroid EVDI、[osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3)
+- Root / 隐藏 / 扩展组件：[tiann/KernelSU](https://github.com/tiann/KernelSU)、[Baka-SU/BakaSU](https://github.com/Baka-SU/BakaSU)、[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)、[maxsteeel/nomount](https://github.com/maxsteeel/nomount)、[aerath-stuff/fgetpriority](https://github.com/aerath-stuff/fgetpriority)、[cctv18/Baseband-guard](https://github.com/cctv18/Baseband-guard)、Lindroid EVDI、[osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3)
 - 原 6.6 项目：[cctv18/oppo_oplus_realme_sm8750](https://github.com/cctv18/oppo_oplus_realme_sm8750)
 
 本仓库脚本及上游 GPL-2.0 内核/驱动代码遵循 [GPL-2.0](LICENSE) 许可证发布。

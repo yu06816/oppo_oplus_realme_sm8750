@@ -2,6 +2,7 @@ name: 一加13 6.18 内核云端构建
 
 # 全部在 GitHub 云端编译。手动触发：Actions -> 一加13 6.18 内核云端构建 -> Run workflow。
 # 根目录 UPSTREAM_REF 文件记录默认上游版本；上游同步 PR 合并到 main 修改该文件时会自动触发一次构建。
+# 注：上游源码拉取到短路径 /tmp/op13 构建（避免 qcacld 超长编译命令撞 128KB 参数上限），不占用额外磁盘分区。
 on:
   workflow_dispatch:
     inputs:
@@ -20,11 +21,6 @@ on:
         required: true
         type: boolean
         default: true
-      kpm_enable:
-        description: '启用KPM(KPatch-Next修补内核并附带kpn.zip；实验性，刷前请备份boot)'
-        required: true
-        type: boolean
-        default: false
       droidspaces_enable:
         description: 'Droidspaces容器支持（false关闭；standard开启容器命名空间+NTSync+防崩；extend额外加EVDI虚拟显示[6.18实验]）'
         required: true
@@ -92,7 +88,6 @@ jobs:
       OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
       OP13_KSU_TYPE: ${{ inputs.ksu_type || 'ksu' }}
       OP13_BBG: ${{ (github.event_name == 'push' || inputs.baseband_guard) && '1' || '0' }}
-      OP13_KPM_ENABLE: ${{ inputs.kpm_enable && '1' || '0' }}
       OP13_DROIDSPACES: ${{ inputs.droidspaces_enable || 'false' }}
       RELEASE_BOOT_IMG: ${{ inputs.release_boot_img && '1' || '0' }}
     steps:
@@ -134,7 +129,7 @@ jobs:
           echo "- 上游 palazik 版本: **$UP_REF**"
           echo "- KSU 分支: **${OP13_KSU_TYPE}**"
           echo "- 性能调优 perf: **${OP13_PERF}** / 诊断日志器 logger: **${OP13_LOGGER}** / memcomp: **${OP13_MEMCOMP}**"
-          echo "- 防格基带保护 BBG: **${OP13_BBG}** / KPM: **${OP13_KPM_ENABLE}** / Droidspaces: **${OP13_DROIDSPACES}**"
+          echo "- 防格基带保护 BBG: **${OP13_BBG}** / Droidspaces: **${OP13_DROIDSPACES}**"
           echo "- 内核 LOCALVERSION: **$KNAME** / 附带 boot-full.img: **${RELEASE_BOOT_IMG}**"
         } >> "$GITHUB_STEP_SUMMARY"
 
@@ -149,18 +144,22 @@ jobs:
     - name: 拉取上游仓库并注入定制钩子
       run: |
         set -e
-        git init -q upstream
-        git -C upstream remote add origin https://github.com/palazik/op13_kernel_6.18.git
-        git -C upstream fetch -q --depth 1 origin "$UP_REF"
-        git -C upstream -c advice.detachedHead=false checkout -q FETCH_HEAD
-        UP_SHA=$(git -C upstream rev-parse HEAD)
+        # 使用极短路径 /tmp/op13：qcacld 编译命令的 -I 路径极多，路径前缀过长会撞 Linux 单参数 128KB 上限（Argument list too long）
+        UP_DIR=/tmp/op13
+        rm -rf "$UP_DIR"
+        mkdir -p "$UP_DIR"
+        git -C "$UP_DIR" init -q
+        git -C "$UP_DIR" remote add origin https://github.com/palazik/op13_kernel_6.18.git
+        git -C "$UP_DIR" fetch -q --depth 1 origin "$UP_REF"
+        git -C "$UP_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        UP_SHA=$(git -C "$UP_DIR" rev-parse HEAD)
         echo "UP_SHA=$UP_SHA" >> "$GITHUB_ENV"
-        echo "上游 palazik/op13_kernel_6.18 提交: $UP_SHA"
+        echo "上游 palazik/op13_kernel_6.18 提交: $UP_SHA (目录 $UP_DIR)"
 
         # 复制本仓库定制脚本到上游目录并注入钩子（锚点不符立即失败，不会浪费后续拉取与编译时间）
-        mkdir -p upstream/tools/custom
-        cp -r custom/. upstream/tools/custom/
-        python3 upstream/tools/custom/customize.py upstream
+        mkdir -p "$UP_DIR/tools/custom"
+        cp -r custom/. "$UP_DIR/tools/custom/"
+        python3 "$UP_DIR/tools/custom/customize.py" "$UP_DIR"
     - name: Free disk space
       run: |
         sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
@@ -220,10 +219,10 @@ jobs:
         echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
         rustc --version; bindgen --version
     - name: Sources (拉取内核与各驱动源码)
-      working-directory: upstream
+      working-directory: /tmp/op13
       run: bash scripts/fetch.sh
     - name: 准备内置 KernelSU 分支源码
-      working-directory: upstream
+      working-directory: /tmp/op13
       run: bash tools/custom/setup_ksu.sh
     - name: Restore ccache
       uses: actions/cache/restore@v4
@@ -232,38 +231,38 @@ jobs:
         key: ccache-${{ github.run_id }}
         restore-keys: ccache-
     - name: Build GKI kernel
-      working-directory: upstream
+      working-directory: /tmp/op13
       run: bash scripts/build_gki.sh
     - name: Build SoC modules (sun)
       id: soc
       continue-on-error: true
       run: bash scripts/build_soc.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Build techpack modules (sun)
       id: tp
       continue-on-error: true
       run: bash scripts/build_tp.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Build OnePlus boot modules
       id: oplus
       continue-on-error: true
       run: bash scripts/build_oplus.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Build OnePlus extra modules (touch)
       id: extra
       continue-on-error: true
       run: bash scripts/build_extra.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Build every other OnePlus driver (from OnePlus' Bazel definitions) and WALT
       id: vendor
       continue-on-error: true
       run: bash scripts/build_vendor.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Display driver (the OnePlus 13's, with OnePlus' extension)
       id: display
       continue-on-error: true
       run: bash scripts/build_display.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Save ccache
       if: always()
       uses: actions/cache/save@v4
@@ -278,7 +277,7 @@ jobs:
           "top: $(ps -eo rss=,comm= --sort=-rss | head -2 | awk '{printf "%s %dM; ", $2, $1/1024}')"; done) &
         trap "kill $! 2>/dev/null" EXIT
         bash scripts/build_bootimg.sh
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: AnyKernel3 zip
       id: ak3
       if: steps.bootimg.outcome == 'success'
@@ -289,7 +288,7 @@ jobs:
         bash scripts/build_ak3.sh
         bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip
         bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip out/boot/boot-full.img
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: Collect
       if: always()
       run: |
@@ -322,12 +321,12 @@ jobs:
         cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
         echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
         du -sh dist/*
-      working-directory: upstream
+      working-directory: /tmp/op13
     - uses: actions/upload-artifact@v4
       if: always()
       with:
         name: op13-618-debug-${{ github.run_number }}
-        path: upstream/dist/
+        path: /tmp/op13/dist/
         retention-days: 14
     - name: Result（检查全部构建阶段与一加15回退）
       if: always()
@@ -344,11 +343,11 @@ jobs:
         bash scripts/check_op15_fallback.sh || fail=1
         [ -z "$fail" ] && echo "every step built; the AnyKernel3 zip is there"
         [ -z "$fail" ]
-      working-directory: upstream
+      working-directory: /tmp/op13
     - name: 整理发布产物
       id: pack_rel
       if: success()
-      working-directory: upstream
+      working-directory: /tmp/op13
       run: |
         set -euo pipefail
         OUT="$GITHUB_WORKSPACE/out-release"
@@ -362,7 +361,6 @@ jobs:
         esac
         FTAGS=""
         [ "${OP13_BBG}" = 1 ] && FTAGS="${FTAGS}-BBG" || true
-        [ "${OP13_KPM_ENABLE}" = 1 ] && FTAGS="${FTAGS}-KPM" || true
         [ "${OP13_DROIDSPACES}" = "standard" ] && FTAGS="${FTAGS}-DSS" || true
         [ "${OP13_DROIDSPACES}" = "extend" ] && FTAGS="${FTAGS}-DSSext" || true
         [ "${OP13_PERF}" != 1 ] && FTAGS="${FTAGS}-noperf" || true
@@ -374,9 +372,6 @@ jobs:
         cp -f out/ksu-info.txt "$OUT/ksu-info.txt" || true
         if [ -f out/gki-build.log ]; then
           grep -iE 'KernelSU.*(version|tag|commit)' out/gki-build.log | tail -5 >> "$OUT/ksu-info.txt" || true
-        fi
-        if [ "${OP13_KPM_ENABLE}" = 1 ]; then
-          curl -fSL --retry 3 https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip -o "$OUT/kpn.zip"
         fi
         if [ "${RELEASE_BOOT_IMG}" = 1 ]; then
           cp -f out/boot/boot-full.img "$OUT/boot-full.img"
@@ -391,7 +386,6 @@ jobs:
           printf 'KSU_LABEL=%q\n' "$KSU_LABEL"
           printf 'AK3_NAME=%q\n' "$AK3_NAME"
           printf 'OP13_BBG=%q\n' "${OP13_BBG}"
-          printf 'OP13_KPM_ENABLE=%q\n' "${OP13_KPM_ENABLE}"
           printf 'OP13_DROIDSPACES=%q\n' "${OP13_DROIDSPACES}"
           printf 'OP13_PERF=%q\n' "${OP13_PERF}"
           printf 'OP13_LOGGER=%q\n' "${OP13_LOGGER}"
@@ -448,14 +442,6 @@ jobs:
         - 内核已内置 NoMount 与 fgetpriority，并开启 tmpfs XATTR/ACL。若使用 NoMount 请在 KernelSU 管理器中安装其元模块（meta module）：[NoMount releases](https://github.com/maxsteeel/nomount/releases)；也可按个人习惯使用 mountify、meta-overlayfs、hybrid mount 等元模块。"
         fi
 
-        KPM_MD=""
-        if [ "${OP13_KPM_ENABLE}" = 1 ]; then
-          KPM_MD="### KPM (KPatch-Next) 使用说明
-        - 本内核已在打包前通过 kptools 修补进 kpimg（内置驱动层 initramfs 不受影响）。
-        - 附件中的 kpn.zip 为 KernelPatch Next 配套包，请按 KPatch-Next 说明安装/使用。
-        - 注意：KPM 不能与 SukiSU/(Re)SukiSU 等内核已内置的其他 KPM 实现混用（本内核本身未内置其他 KPM）；KPM 属底层二进制修补，刷入前请务必备份 boot。"
-        fi
-
         DSS_MD=""
         if [ "${OP13_DROIDSPACES}" != "false" ]; then
           DSS_MD="### Droidspaces 容器支持
@@ -482,7 +468,7 @@ jobs:
         - 本仓库：https://github.com/${{ github.repository }}
         - Root / KSU：**${KSU_DESC}**（内置源码标识：${KSU_DESCRIBE:-无}）
         - 性能调优 perf（AutoFDO / Oryon 优化 / ADIOS 默认 IO 调度 / BBRv3+fq / NEON LZ4 / f2fs 调优等）：**${OP13_PERF}**
-        - 防格基带保护 BBG：**${OP13_BBG}** | KPM：**${OP13_KPM_ENABLE}** | Droidspaces：**${OP13_DROIDSPACES}**
+        - 防格基带保护 BBG：**${OP13_BBG}** | Droidspaces：**${OP13_DROIDSPACES}**
         - memcomp（实验）：**${OP13_MEMCOMP}** | 启动诊断日志器 logger：**${OP13_LOGGER}**
         - LOCALVERSION：**${CUSTOM_KNAME}**
 
@@ -508,8 +494,6 @@ jobs:
 
         ${KSU_INSTALL_MD}
 
-        ${KPM_MD}
-
         ${DSS_MD}
 
         ${BOOT_MD}
@@ -533,7 +517,6 @@ jobs:
         EOF
 
         assets=("$AK3_NAME" "kernel.config" "pins.lock" "ksu-info.txt")
-        [ -f kpn.zip ] && assets+=("kpn.zip") || true
         [ -f boot-full.img ] && assets+=("boot-full.img") || true
 
         gh release create "$TAG" \
