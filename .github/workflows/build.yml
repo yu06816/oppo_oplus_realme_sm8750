@@ -1,0 +1,543 @@
+name: 一加13 6.18 内核云端构建
+
+# 全部在 GitHub 云端编译。手动触发：Actions -> 一加13 6.18 内核云端构建 -> Run workflow。
+# 根目录 UPSTREAM_REF 文件记录默认上游版本；上游同步 PR 合并到 main 修改该文件时会自动触发一次构建。
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_type:
+        description: '内置KernelSU分支（ksu=官方原版最稳[默认]；bakasu=BakaSU；ksunext=KernelSU-Next dev；none=不内置）'
+        required: true
+        type: choice
+        default: 'ksu'
+        options:
+          - 'ksu'
+          - 'bakasu'
+          - 'ksunext'
+          - 'none'
+      baseband_guard:
+        description: '启用防格基带保护(BBG，阻止恶意写入非白名单分区；默认放行boot/init_boot不影响刷内核)'
+        required: true
+        type: boolean
+        default: true
+      kpm_enable:
+        description: '启用KPM(KPatch-Next修补内核并附带kpn.zip；实验性，刷前请备份boot)'
+        required: true
+        type: boolean
+        default: false
+      droidspaces_enable:
+        description: 'Droidspaces容器支持（false关闭；standard开启容器命名空间+NTSync+防崩；extend额外加EVDI虚拟显示[6.18实验]）'
+        required: true
+        type: choice
+        default: 'false'
+        options:
+          - 'false'
+          - 'standard'
+          - 'extend'
+      kernel_suffix:
+        description: '自定义内核版本后缀（留空默认-palaziks.ShiftPorts；填写后作为LOCALVERSION，仅限字母数字._-）'
+        required: false
+        type: string
+        default: ''
+      upstream_ref:
+        description: '临时指定上游palazik版本（tag如test-99、分支如main或commit；留空读取仓库UPSTREAM_REF文件）'
+        required: false
+        type: string
+        default: ''
+      perf:
+        description: '性能调优（Oryon -mcpu优化/AutoFDO/ADIOS默认/BBRv3+fq/NEON LZ4/f2fs调优，推荐开启）'
+        required: true
+        type: boolean
+        default: true
+      logger:
+        description: '启动诊断日志器（救砖调试用：RAM日志跨重启保留+60秒卡死任务转储+阻止panic自动重启）'
+        required: true
+        type: boolean
+        default: false
+      memcomp:
+        description: '实验性memcomp内存原地压缩替代zram（需同时开启perf=true）'
+        required: true
+        type: boolean
+        default: false
+      release_boot_img:
+        description: '额外发布boot-full.img（不推荐：带固定SPL 2026-12-01，老ROM回退原版boot有keystore降级风险）'
+        required: true
+        type: boolean
+        default: false
+      clean_ccache:
+        description: '构建前清理本仓库所有ccache-*缓存（更改编译环境或缓存异常时勾选）'
+        required: true
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+    paths:
+      - UPSTREAM_REF
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    permissions:
+      contents: read
+      actions: write
+    env:
+      TZ: Asia/Shanghai
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 9G
+      CCACHE_COMPRESS: 'true'
+      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+      OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
+      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+      OP13_KSU_TYPE: ${{ inputs.ksu_type || 'ksu' }}
+      OP13_BBG: ${{ (github.event_name == 'push' || inputs.baseband_guard) && '1' || '0' }}
+      OP13_KPM_ENABLE: ${{ inputs.kpm_enable && '1' || '0' }}
+      OP13_DROIDSPACES: ${{ inputs.droidspaces_enable || 'false' }}
+      RELEASE_BOOT_IMG: ${{ inputs.release_boot_img && '1' || '0' }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: 参数检查与缓存处理
+      id: params
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -e
+        UP_REF="${{ inputs.upstream_ref }}"
+        if [ -z "$UP_REF" ]; then
+          UP_REF=$(tr -d '[:space:]' < UPSTREAM_REF)
+        fi
+        if ! echo "$UP_REF" | grep -Eq '^[a-zA-Z0-9._/-]+$' || [[ "$UP_REF" == -* ]] || [[ "$UP_REF" == *..* ]]; then
+          echo "::error::非法的 upstream_ref: $UP_REF"
+          exit 1
+        fi
+        SUFFIX="${{ inputs.kernel_suffix }}"
+        SUFFIX="${SUFFIX#-}"
+        if [ -n "$SUFFIX" ]; then
+          if ! echo "$SUFFIX" | grep -Eq '^[a-zA-Z0-9._-]{1,50}$'; then
+            echo "::error::kernel_suffix 只能包含字母/数字/点/下划线/连字符且不超过50字符: $SUFFIX"
+            exit 1
+          fi
+          KNAME="-$SUFFIX"
+        else
+          KNAME="-palaziks.ShiftPorts"
+        fi
+        if [ "${OP13_MEMCOMP}" = "1" ] && [ "${OP13_PERF}" != "1" ]; then
+          echo "::error::memcomp 依赖性能调优，请同时将 perf 设为 true"
+          exit 1
+        fi
+        echo "UP_REF=$UP_REF" >> "$GITHUB_ENV"
+        echo "CUSTOM_KNAME=$KNAME" >> "$GITHUB_ENV"
+
+        {
+          echo "### 本次一加13 6.18 云端构建参数"
+          echo "- 上游 palazik 版本: **$UP_REF**"
+          echo "- KSU 分支: **${OP13_KSU_TYPE}**"
+          echo "- 性能调优 perf: **${OP13_PERF}** / 诊断日志器 logger: **${OP13_LOGGER}** / memcomp: **${OP13_MEMCOMP}**"
+          echo "- 防格基带保护 BBG: **${OP13_BBG}** / KPM: **${OP13_KPM_ENABLE}** / Droidspaces: **${OP13_DROIDSPACES}**"
+          echo "- 内核 LOCALVERSION: **$KNAME** / 附带 boot-full.img: **${RELEASE_BOOT_IMG}**"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ "${{ inputs.clean_ccache }}" = "true" ]; then
+          echo "正在清理仓库内所有 ccache-* 缓存..."
+          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("ccache-")) | .id' || true)
+          for id in $ids; do
+            echo "删除缓存 $id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
+          done
+        fi
+    - name: 拉取上游仓库并注入定制钩子
+      run: |
+        set -e
+        git init -q upstream
+        git -C upstream remote add origin https://github.com/palazik/op13_kernel_6.18.git
+        git -C upstream fetch -q --depth 1 origin "$UP_REF"
+        git -C upstream -c advice.detachedHead=false checkout -q FETCH_HEAD
+        UP_SHA=$(git -C upstream rev-parse HEAD)
+        echo "UP_SHA=$UP_SHA" >> "$GITHUB_ENV"
+        echo "上游 palazik/op13_kernel_6.18 提交: $UP_SHA"
+
+        # 复制本仓库定制脚本到上游目录并注入钩子（锚点不符立即失败，不会浪费后续拉取与编译时间）
+        mkdir -p upstream/tools/custom
+        cp -r custom/. upstream/tools/custom/
+        python3 upstream/tools/custom/customize.py upstream
+    - name: Free disk space
+      run: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+          /usr/local/share/boost /usr/share/swift /usr/local/.ghcup
+        sudo docker image prune -af > /dev/null || true
+        df -h /
+    - name: Swap
+      run: |
+        sudo swapoff -a || true
+        avail=$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)
+        size=$(( avail - 8 < 32 ? avail - 8 : 32 ))
+        [ "$size" -ge 16 ] || { echo "::error::only ${avail}G free on /mnt, no room for 16G of swap"; exit 1; }
+        sudo fallocate -l "${size}G" /mnt/op13.swap && sudo chmod 600 /mnt/op13.swap
+        sudo mkswap -q /mnt/op13.swap && sudo swapon /mnt/op13.swap
+        free -h; df -h /mnt
+    - name: Restore host tools (pahole, bindgen)
+      uses: actions/cache@v4
+      with:
+        path: ~/host-tools
+        key: host-tools-pahole1.30-bindgen0.72.1-noble
+    - name: Host packages
+      run: |
+        # LLVM 22 from apt.llvm.org: the major Android built android17-6.18 with (its pinned
+        # clang-r584948c is 22.0.1; the LTS branch moved to r596125, build.config.constants -- the
+        # kernel builds with either, and every module is ours); Ubuntu 24.04 only has up to 19, and
+        # googlesource serves the r584948c archive too slowly for every run (a54c64a)
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+        echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
+          ccache kmod python3 clang-22 lld-22 llvm-22 zip unzip qemu-user-static
+        /usr/lib/llvm-22/bin/clang --version | head -1
+        # pahole (the kernel's BTF): Ubuntu 24.04's 1.25 stops at 4096 per-CPU variables and writes
+        # BTF 6.18's resolve_btfids refuses ("load BTF from vmlinux.unstripped: Invalid argument",
+        # run 45375007648); 1.30 from its release tag
+        # (pahole and bindgen are kept in ~/host-tools between runs: built once, not every time)
+        T=$HOME/host-tools
+        if [ ! -x "$T/bin/pahole" ]; then
+          git clone -q --depth 1 --branch v1.30 --recurse-submodules --shallow-submodules \
+            https://github.com/acmel/dwarves /tmp/dwarves
+          cmake -S /tmp/dwarves -B /tmp/dwarves/build -DCMAKE_BUILD_TYPE=Release -D__LIB=lib \
+            -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$T" > /dev/null
+          make -C /tmp/dwarves/build -j"$(nproc)" > /dev/null
+          make -C /tmp/dwarves/build install > /dev/null
+        fi
+        echo "$T/bin" >> "$GITHUB_PATH"
+        export PATH=$T/bin:$PATH
+        pahole --version
+        # Rust (CONFIG_RUST, as gki_defconfig: Android's ashmem is a Rust driver in 6.18, and the
+        # Rust binder module): rustc 1.91.1 as build.config.constants pins (RUSTC_VERSION), with
+        # the standard library's source, and bindgen on clang 22's libclang
+        rustup toolchain install 1.91.1 --profile minimal --component rust-src --component rustfmt > /dev/null
+        rustup default 1.91.1
+        # bindgen 0.71+ (6.18's rust/bindgen_parameters uses --with-attribute-custom-enum; Ubuntu's
+        # 0.66.1 refused it, run 45406978150)
+        [ -x "$T/bin/bindgen" ] || cargo install -q bindgen-cli --version 0.72.1 --locked --root "$T"
+        echo "LIBCLANG_PATH=/usr/lib/llvm-22/lib" >> "$GITHUB_ENV"
+        rustc --version; bindgen --version
+    - name: Sources (拉取内核与各驱动源码)
+      working-directory: upstream
+      run: bash scripts/fetch.sh
+    - name: 准备内置 KernelSU 分支源码
+      working-directory: upstream
+      run: bash tools/custom/setup_ksu.sh
+    - name: Restore ccache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-${{ github.run_id }}
+        restore-keys: ccache-
+    - name: Build GKI kernel
+      working-directory: upstream
+      run: bash scripts/build_gki.sh
+    - name: Build SoC modules (sun)
+      id: soc
+      continue-on-error: true
+      run: bash scripts/build_soc.sh
+      working-directory: upstream
+    - name: Build techpack modules (sun)
+      id: tp
+      continue-on-error: true
+      run: bash scripts/build_tp.sh
+      working-directory: upstream
+    - name: Build OnePlus boot modules
+      id: oplus
+      continue-on-error: true
+      run: bash scripts/build_oplus.sh
+      working-directory: upstream
+    - name: Build OnePlus extra modules (touch)
+      id: extra
+      continue-on-error: true
+      run: bash scripts/build_extra.sh
+      working-directory: upstream
+    - name: Build every other OnePlus driver (from OnePlus' Bazel definitions) and WALT
+      id: vendor
+      continue-on-error: true
+      run: bash scripts/build_vendor.sh
+      working-directory: upstream
+    - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+      id: display
+      continue-on-error: true
+      run: bash scripts/build_display.sh
+      working-directory: upstream
+    - name: Save ccache
+      if: always()
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-${{ github.run_id }}
+    - name: Boot image
+      id: bootimg
+      continue-on-error: true
+      run: |
+        (while sleep 120; do echo "mem: $(free -m | awk '/^Mem/{print "used " $3 "M avail " $7 "M"} /^Swap/{print "swap " $3 "M"}' | paste -sd' ')" \
+          "top: $(ps -eo rss=,comm= --sort=-rss | head -2 | awk '{printf "%s %dM; ", $2, $1/1024}')"; done) &
+        trap "kill $! 2>/dev/null" EXIT
+        bash scripts/build_bootimg.sh
+      working-directory: upstream
+    - name: AnyKernel3 zip
+      id: ak3
+      if: steps.bootimg.outcome == 'success'
+      continue-on-error: true
+      run: |
+        [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || sudo systemctl restart systemd-binfmt || true
+        [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || { echo "::error::no qemu-aarch64 binfmt"; exit 1; }
+        bash scripts/build_ak3.sh
+        bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip
+        bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip out/boot/boot-full.img
+      working-directory: upstream
+    - name: Collect
+      if: always()
+      run: |
+        ccache -s || true
+        mkdir -p dist/gki dist/soc dist/logs
+        cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+          out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
+        [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+        find src/soc -name '*.ko' -exec cp {} dist/soc/ \; 2>/dev/null || true
+        cp src/soc/Module.symvers dist/soc/ 2>/dev/null || true
+        mkdir -p dist/tp && cp out/tpmods/*.ko dist/tp/ 2>/dev/null || true
+        cp -r out/tp-log dist/logs/ 2>/dev/null || true
+        mkdir -p dist/oplus && cp out/oplusmods/*.ko dist/oplus/ 2>/dev/null || true
+        cp -r out/oplus-log dist/logs/ 2>/dev/null || true
+        mkdir -p dist/extra && cp out/extramods/*.ko dist/extra/ 2>/dev/null || true
+        cp -r out/extra-log dist/logs/ 2>/dev/null || true
+        mkdir -p dist/vendor && cp out/vendormods/*.ko dist/vendor/ 2>/dev/null || true
+        cp -r out/vendor-log dist/logs/ 2>/dev/null || true
+        mkdir -p dist/walt && cp out/waltmods/*.ko dist/walt/ 2>/dev/null || true
+        cp -r out/walt-log dist/logs/ 2>/dev/null || true
+        cp -r out/display-log dist/logs/ 2>/dev/null && rm -f dist/logs/display-log/*.ko || true
+        cp out/vendor/modules.json out/vendor/plan.txt dist/logs/ 2>/dev/null || true
+        cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
+        cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
+        cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
+        # the zip only, no boot images (from test-98 on): a boot image brings its own patch level
+        cp out/boot/*.zip dist/ 2>/dev/null || true
+        cp src/pins.lock dist/logs/ 2>/dev/null || true
+        cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
+        cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
+        echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
+        du -sh dist/*
+      working-directory: upstream
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: op13-618-debug-${{ github.run_number }}
+        path: upstream/dist/
+        retention-days: 14
+    - name: Result（检查全部构建阶段与一加15回退）
+      if: always()
+      run: |
+        fail=
+        for s in "SoC modules=${{ steps.soc.outcome }}" "techpack modules=${{ steps.tp.outcome }}" \
+            "OnePlus boot modules=${{ steps.oplus.outcome }}" "OnePlus extra modules=${{ steps.extra.outcome }}" \
+            "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" "display driver=${{ steps.display.outcome }}" \
+            "boot image=${{ steps.bootimg.outcome }}" "AnyKernel3 zip=${{ steps.ak3.outcome }}"; do
+          [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+        done
+        [ -f dist/AnyKernel3-op13.zip ] || { echo "::error::no AnyKernel3-op13.zip"; fail=1; }
+        # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
+        bash scripts/check_op15_fallback.sh || fail=1
+        [ -z "$fail" ] && echo "every step built; the AnyKernel3 zip is there"
+        [ -z "$fail" ]
+      working-directory: upstream
+    - name: 整理发布产物
+      id: pack_rel
+      if: success()
+      working-directory: upstream
+      run: |
+        set -euo pipefail
+        OUT="$GITHUB_WORKSPACE/out-release"
+        rm -rf "$OUT" && mkdir -p "$OUT"
+        REL_VER=$(cat out/gki/include/config/kernel.release)
+        case "${OP13_KSU_TYPE}" in
+          ksu) KSU_LABEL="KSU-Official" ;;
+          bakasu) KSU_LABEL="BakaSU" ;;
+          ksunext) KSU_LABEL="KSUNext" ;;
+          none) KSU_LABEL="NoKSU" ;;
+        esac
+        FTAGS=""
+        [ "${OP13_BBG}" = 1 ] && FTAGS="${FTAGS}-BBG" || true
+        [ "${OP13_KPM_ENABLE}" = 1 ] && FTAGS="${FTAGS}-KPM" || true
+        [ "${OP13_DROIDSPACES}" = "standard" ] && FTAGS="${FTAGS}-DSS" || true
+        [ "${OP13_DROIDSPACES}" = "extend" ] && FTAGS="${FTAGS}-DSSext" || true
+        [ "${OP13_PERF}" != 1 ] && FTAGS="${FTAGS}-noperf" || true
+        [ "${OP13_LOGGER}" = 1 ] && FTAGS="${FTAGS}-logger" || true
+        AK3_NAME="AnyKernel3_${KSU_LABEL}_${REL_VER}${FTAGS}.zip"
+        cp -f out/boot/AnyKernel3-op13.zip "$OUT/$AK3_NAME"
+        cp -f out/gki/.config "$OUT/kernel.config"
+        cp -f src/pins.lock "$OUT/pins.lock"
+        cp -f out/ksu-info.txt "$OUT/ksu-info.txt" || true
+        if [ -f out/gki-build.log ]; then
+          grep -iE 'KernelSU.*(version|tag|commit)' out/gki-build.log | tail -5 >> "$OUT/ksu-info.txt" || true
+        fi
+        if [ "${OP13_KPM_ENABLE}" = 1 ]; then
+          curl -fSL --retry 3 https://github.com/cctv18/KPatch-Next/releases/latest/download/kpn.zip -o "$OUT/kpn.zip"
+        fi
+        if [ "${RELEASE_BOOT_IMG}" = 1 ]; then
+          cp -f out/boot/boot-full.img "$OUT/boot-full.img"
+        fi
+        {
+          printf 'REL_VER=%q\n' "$REL_VER"
+          printf 'UP_REF=%q\n' "$UP_REF"
+          printf 'UP_SHA=%q\n' "$UP_SHA"
+          printf 'UP_SHORT=%q\n' "${UP_SHA:0:7}"
+          printf 'CUSTOM_KNAME=%q\n' "${CUSTOM_KNAME}"
+          printf 'OP13_KSU_TYPE=%q\n' "${OP13_KSU_TYPE}"
+          printf 'KSU_LABEL=%q\n' "$KSU_LABEL"
+          printf 'AK3_NAME=%q\n' "$AK3_NAME"
+          printf 'OP13_BBG=%q\n' "${OP13_BBG}"
+          printf 'OP13_KPM_ENABLE=%q\n' "${OP13_KPM_ENABLE}"
+          printf 'OP13_DROIDSPACES=%q\n' "${OP13_DROIDSPACES}"
+          printf 'OP13_PERF=%q\n' "${OP13_PERF}"
+          printf 'OP13_LOGGER=%q\n' "${OP13_LOGGER}"
+          printf 'OP13_MEMCOMP=%q\n' "${OP13_MEMCOMP}"
+          printf 'RELEASE_BOOT_IMG=%q\n' "${RELEASE_BOOT_IMG}"
+        } > "$OUT/meta.env"
+        ls -lh "$OUT"
+    - name: 上传 Release 工件
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: release-files
+        path: out-release/
+        retention-days: 14
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-files
+        path: release_files
+    - name: 创建 Release 并上传刷机包
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        cd release_files
+        source ./meta.env
+        TIME_FORM=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')
+        TAG_TIME=$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')
+        REF_SLUG=$(echo "$UP_REF" | tr -c 'a-zA-Z0-9._-' '_')
+        TAG="OP13-6.18-${REF_SLUG}-${TAG_TIME}"
+        TITLE="一加13 6.18内核 | ${UP_REF} | ${KSU_LABEL} | ${REL_VER}"
+
+        KSU_DESCRIBE=$(sed -n 's/^describe=//p' ksu-info.txt 2>/dev/null || true)
+        KSU_MANAGER_URL=$(sed -n 's/^manager_url=//p' ksu-info.txt 2>/dev/null || true)
+
+        case "${OP13_KSU_TYPE}" in
+          ksu) KSU_DESC="官方原版 KernelSU (tiann/KernelSU)" ;;
+          bakasu) KSU_DESC="BakaSU（默认 Tracepoint 钩子）" ;;
+          ksunext) KSU_DESC="KernelSU-Next（官方 dev 分支）" ;;
+          none) KSU_DESC="无内置 KernelSU" ;;
+        esac
+
+        if [ "${OP13_KSU_TYPE}" = "none" ]; then
+          KSU_INSTALL_MD="本包未内置 KernelSU，仅提供纯净 6.18 内核与内置驱动层（NoMount/fgetpriority 代码仍在内核中但无 KSU 用户态）。"
+        else
+          KSU_INSTALL_MD="内核已内置 **${KSU_DESC}**，开机后无需修补 init_boot，安装对应管理器即可使用 Root：
+        - 管理器下载：${KSU_MANAGER_URL}
+        - 内核已内置 NoMount 与 fgetpriority，并开启 tmpfs XATTR/ACL。若使用 NoMount 请在 KernelSU 管理器中安装其元模块（meta module）：[NoMount releases](https://github.com/maxsteeel/nomount/releases)；也可按个人习惯使用 mountify、meta-overlayfs、hybrid mount 等元模块。"
+        fi
+
+        KPM_MD=""
+        if [ "${OP13_KPM_ENABLE}" = 1 ]; then
+          KPM_MD="### KPM (KPatch-Next) 使用说明
+        - 本内核已在打包前通过 kptools 修补进 kpimg（内置驱动层 initramfs 不受影响）。
+        - 附件中的 kpn.zip 为 KernelPatch Next 配套包，请按 KPatch-Next 说明安装/使用。
+        - 注意：KPM 不能与 SukiSU/(Re)SukiSU 等内核已内置的其他 KPM 实现混用（本内核本身未内置其他 KPM）；KPM 属底层二进制修补，刷入前请务必备份 boot。"
+        fi
+
+        DSS_MD=""
+        if [ "${OP13_DROIDSPACES}" != "false" ]; then
+          DSS_MD="### Droidspaces 容器支持
+        - 当前模式：**${OP13_DROIDSPACES}**（已开启 PID_NS / USER_NS / IPC_NS / SYSVIPC / POSIX_MQUEUE / NTSync 与 oplus_bsp_midas 空指针保护）。"
+          if [ "${OP13_DROIDSPACES}" = "extend" ]; then
+            DSS_MD="${DSS_MD}
+        - extend 模式额外编译了 Lindroid EVDI 虚拟显示驱动与虚拟 HCI 支持（6.18 属实验性支持，使用前建议充分测试）。"
+          fi
+        fi
+
+        BOOT_MD=""
+        if [ -f boot-full.img ]; then
+          BOOT_MD="### 关于附件 boot-full.img（默认不建议刷入）
+        boot-full.img 带有固定安全补丁级别 **2026-12-01** 的 AVB footer。在低于 ColorOS 17.0.2.300 的 ROM 上，一旦启动过它，keystore 补丁级别会升到 2026-12-01，之后再刷回旧补丁级别的官方原版 boot 会因降级无法解密 /data 而进 recovery！
+        - 若确需使用/回退，请先用上游 [scripts/stock_boot.sh](https://github.com/palazik/op13_kernel_6.18/blob/main/scripts/stock_boot.sh) 给官方原版 boot.img 赋予相同补丁级别（生成 boot-spl2026-12-01.img）。
+        - 强烈建议日常只刷本 Release 的 AnyKernel3 zip（保留你手机当前 boot 的安全补丁级别）。"
+        fi
+
+        cat > release_notes.md <<EOF
+        ### 📱 一加 13（PJZ110 等 SM8750）Linux 6.18 内核 | 云端构建信息
+
+        - 内核版本：**${REL_VER}**
+        - 上游基准：[palazik/op13_kernel_6.18](https://github.com/palazik/op13_kernel_6.18) **${UP_REF}**（commit ${UP_SHORT}，构建于 ${TIME_FORM}，北京时间）
+        - 本仓库：https://github.com/${{ github.repository }}
+        - Root / KSU：**${KSU_DESC}**（内置源码标识：${KSU_DESCRIBE:-无}）
+        - 性能调优 perf（AutoFDO / Oryon 优化 / ADIOS 默认 IO 调度 / BBRv3+fq / NEON LZ4 / f2fs 调优等）：**${OP13_PERF}**
+        - 防格基带保护 BBG：**${OP13_BBG}** | KPM：**${OP13_KPM_ENABLE}** | Droidspaces：**${OP13_DROIDSPACES}**
+        - memcomp（实验）：**${OP13_MEMCOMP}** | 启动诊断日志器 logger：**${OP13_LOGGER}**
+        - LOCALVERSION：**${CUSTOM_KNAME}**
+
+        > **⚠️ 适用机型警告（务必阅读）**
+        > - 本 6.18 内核**仅支持一加 13（SM8750：PJZ110 / CPH2653 / CPH2655 / CPH2649）**！
+        > - **不再兼容**一加 13T、Ace 系列、一加平板、真我其他机型，**也不支持天玑 MT6991 机型**。本仓库自切换 6.18 起已摒弃 6.6 全机型通用 OKI 方案。
+        > - 上游实测 ROM：ColorOS 16.0.10 CN、ColorOS 17.0.1、**ColorOS 17.0.2.300**（含 PJZ110_17.0.2.300(CN01) / F.11，SPL 2026-12-01；test-96 起修复了 17.0.2.300 的 modem 内存与热点 Wi-Fi 问题）。
+
+        ---
+
+        ### 📦 安装方法（推荐 AnyKernel3 zip，保留原 boot 安全补丁级别）
+
+        本包只替换你手机当前 boot 里的内核：保留原 boot 头部、AVB footer 与安全补丁级别（SPL），不会因为 keystore 补丁级别升级导致回退原版 boot 时无法解锁 /data。刷入原版官方 boot 时 zip 还会自动把原版 boot 备份到 Download/boot-stock_a.img（或 _b）。
+
+        1. **Kernel Flasher 类工具（推荐）**：手机已有 Root 时，使用 [Kernel Flasher](https://github.com/capntrips/KernelFlasher/releases) 或 [Horizon Kernel Flasher](https://github.com/libxzr/HorizonKernelFlasher/releases) 选择本 Release 的 AnyKernel3 zip 刷入当前槽位并重启。
+        2. **Recovery**：若手机有可用 TWRP，可在 TWRP 中直接刷入 AnyKernel3 zip。
+        3. **首次刷入 / 换 Root 分支注意**：
+           - 如果你之前使用的是通过修补 init_boot 注入的 KernelSU LKM（例如上游 test-78~88，或手动修补 init_boot 的内核），**请务必先刷回官方原版 init_boot.img** 再刷本内核，避免 KernelSU 重复加载。
+           - 若之前使用 SukiSU Ultra 等第三方管理器，切换到官方 KernelSU 分支后请换装上方对应的管理器 App。
+           - 新版 KernelSU 管理器大多需要配合元模块（metamodule）挂载模块：内核已内置 NoMount（配 NoMount 元模块），也可选 mountify / meta-overlayfs / hybrid mount 等。
+
+        ---
+
+        ${KSU_INSTALL_MD}
+
+        ${KPM_MD}
+
+        ${DSS_MD}
+
+        ${BOOT_MD}
+
+        ### 🛟 救砖与日志抓取
+
+        - **回退原版内核**：刷入刷机前备份的官方原版 boot.img（或 zip 自动保存到 Download 目录的 boot-stock_X.img）即可回到 6.6 官方内核，无需清数据。
+        - **开机异常抓日志**（能进系统时）：
+          - adb shell "su -c 'dmesg'" > dmesg.txt
+          - adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > last_kernel_log.txt（Power + Volume Up 强制重启进系统后抓取上一次内核的 pstore 日志）
+        - **启动卡死专项日志**：本仓库工作流提供 logger 参数（默认关闭），开启后重新编译刷入可保留完整卡死现场日志（RAM 日志跨重启保留、60 秒未进桌面自动转储阻塞任务、阻止 panic 自动重启丢日志）。
+
+        ### ⚠️ 上游已知问题（来自 palazik README）
+
+        - **待机耗电略高于 6.6**：息屏电流约 70–90 mA（官方 6.6 约 47 mA），与 6.18 最深睡眠状态未完全进入有关（上游 issue #5，test-98/test-99 已尝试恢复部分 6.6 电源默认值，效果仍在观察）。
+        - **内核日志 CoreSight 警告刷屏**：运行中 funnel_runtime_suspend 可能频繁打印 qdss already disabled / qdss already unprepared（上游 issue #5，修复跟进中）。
+        - **本仓库不集成 SUSFS**：按仓库定位不提供 SUSFS 开关，环境隐藏主要依赖内核内置的 NoMount + fgetpriority + 对应元模块/隐藏模块方案。
+        - 各源码版本的精确 commit 记录见本 Release 附件 pins.lock 与 kernel.config；完整编译日志与模块列表可在本次 Actions 运行详情页的 Artifacts 中下载（保留 14 天）。
+
+        **刷写内核有风险，刷入前请务必备份 boot 分区！**
+        EOF
+
+        assets=("$AK3_NAME" "kernel.config" "pins.lock" "ksu-info.txt")
+        [ -f kpn.zip ] && assets+=("kpn.zip") || true
+        [ -f boot-full.img ] && assets+=("boot-full.img") || true
+
+        gh release create "$TAG" \
+          --repo "${{ github.repository }}" \
+          --title "$TITLE" \
+          --notes-file release_notes.md \
+          "${assets[@]}"

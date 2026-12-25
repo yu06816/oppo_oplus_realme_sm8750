@@ -1,0 +1,146 @@
+name: 同步上游 6.18 新版本检测
+
+# 每天自动检测 palazik/op13_kernel_6.18 是否发布了比仓库 UPSTREAM_REF 更新的 test-NN 标签。
+# 若有新版本：推送 sync/upstream-test-NN 分支、更新 UPSTREAM_REF 文件，并尝试创建 PR。
+# 合并 PR 到 main 后（UPSTREAM_REF 变更）会自动触发一次云端构建。
+on:
+  schedule:
+    # UTC 19:23 = 北京时间每天凌晨 03:23（避开整点高峰）
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+    inputs:
+      latest_tag_now:
+        description: '立即检测上游最新 test-NN 标签，若有更新则推送同步分支并创建 PR'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-6.18
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: 检查上游新版本并发起同步 PR
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: 检测最新 test 标签并准备同步分支
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CUR_REF=$(tr -d '[:space:]' < UPSTREAM_REF)
+          echo "当前仓库 UPSTREAM_REF = $CUR_REF"
+
+          # 取全部 test-NN 标签中数字最大的一个（当前约 50 个标签，per_page=100 一页足够）
+          TAGS_JSON=$(gh api "repos/palazik/op13_kernel_6.18/tags?per_page=100")
+          LATEST_NUM=$(echo "$TAGS_JSON" | jq '[.[].name | select(test("^test-[0-9]+$")) | ltrimstr("test-") | tonumber] | max')
+          LATEST_TAG="test-${LATEST_NUM}"
+          [ -n "$LATEST_NUM" ] && [ "$LATEST_NUM" != "null" ] || { echo "::error::未能解析上游最新 test 标签"; exit 1; }
+
+          # 直接取该标签对应的 commit sha 用于对比展示（兼容 annotated tag）
+          LATEST_COMMIT=$(gh api "repos/palazik/op13_kernel_6.18/commits/${LATEST_TAG}" --jq '.sha')
+
+          NEED_UPDATE=0
+          if [[ "$CUR_REF" =~ ^test-([0-9]+)$ ]]; then
+            CUR_NUM="${BASH_REMATCH[1]}"
+            if [ "$LATEST_NUM" -gt "$CUR_NUM" ]; then
+              NEED_UPDATE=1
+            fi
+          else
+            # 当前固定为分支或 commit：若与最新 test 标签 commit 不一致，建议改为锁定最新 test 标签
+            CUR_SHA=$(gh api "repos/palazik/op13_kernel_6.18/commits/${CUR_REF}" --jq '.sha' 2>/dev/null || echo "")
+            if [ "$CUR_SHA" != "$LATEST_COMMIT" ]; then
+              NEED_UPDATE=1
+            fi
+          fi
+
+          if [ "$NEED_UPDATE" -ne 1 ]; then
+            echo "已是最新版本（$CUR_REF 对应最新测试版 $LATEST_TAG），无需同步。"
+            {
+              echo "### 上游 6.18 版本检查"
+              echo "- 当前仓库 UPSTREAM_REF：**$CUR_REF**"
+              echo "- 上游最新测试标签：**$LATEST_TAG**"
+              echo "- 结果：已是最新，无需同步"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "发现新版本：$LATEST_TAG ($LATEST_COMMIT)，当前为 $CUR_REF"
+          BRANCH="sync/upstream-$LATEST_TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          printf 'test-%s\n' "$LATEST_NUM" > UPSTREAM_REF
+          git add UPSTREAM_REF
+          git commit -m "chore(upstream): 同步 palazik 6.18 内核至 $LATEST_TAG"
+          git push -f origin "HEAD:refs/heads/$BRANCH"
+
+          COMPARE_LINK="https://github.com/palazik/op13_kernel_6.18/compare/${CUR_REF}...${LATEST_TAG}"
+          REL_LINK="https://github.com/palazik/op13_kernel_6.18/releases/tag/${LATEST_TAG}"
+          PR_COMPARE="https://github.com/${{ github.repository }}/compare/main...${BRANCH}?expand=1"
+
+          BODY_FILE=$(mktemp)
+          cat > "$BODY_FILE" <<EOF
+          ### 上游 palazik/op13_kernel_6.18 新版本同步
+
+          - 当前仓库 UPSTREAM_REF：\`$CUR_REF\`
+          - 建议升级至：\`$LATEST_TAG\`（commit \`${LATEST_COMMIT:0:7}\`）
+          - 上游对比：[${CUR_REF}...${LATEST_TAG}]($COMPARE_LINK)
+          - 上游 Release 说明：$REL_LINK
+
+          合并本 PR 会将根目录 \`UPSTREAM_REF\` 更新为 \`$LATEST_TAG\`。若你的账号在网页手动点击 Merge，合并产生的 push（仅变更 UPSTREAM_REF）会**自动触发一次 6.18 云端构建**；若未自动触发，可到 Actions →「一加13 6.18 内核云端构建」手动点 Run workflow。
+
+          建议合并后真机测试通过再日常使用（上游测试版偶尔仍可能引入待机/兼容问题，详见上游 Release Notes）。
+          EOF
+
+          PR_OK=0
+          if gh pr create --repo "${{ github.repository }}" --base main --head "$BRANCH" \
+            --title "chore: 同步上游一加13 6.18内核至 $LATEST_TAG" \
+            --body-file "$BODY_FILE"; then
+            PR_OK=1
+          fi
+
+          {
+            echo "### 上游 6.18 发现新版本：$LATEST_TAG"
+            echo "- 当前 UPSTREAM_REF：**$CUR_REF** → 新版本：**$LATEST_TAG**"
+            echo "- 已推送分支：\`$BRANCH\`（仅修改 UPSTREAM_REF）"
+            if [ "$PR_OK" -eq 1 ]; then
+              echo "- 已自动创建 Pull Request，请到 Pull requests 页面审阅合并"
+            else
+              echo "- 未能自动创建 PR（仓库可能未允许 Actions 创建 PR），请[点击此处一键发起 PR]($PR_COMPARE)"
+              echo "  （或在 Settings → Actions → General → Workflow permissions 勾选 Allow GitHub Actions to create and approve pull requests）"
+            fi
+            echo "- [上游代码对比]($COMPARE_LINK) | [上游 Release 说明]($REL_LINK)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$PR_OK" -ne 1 ]; then
+            # 兜底：尝试发 Issue 提醒（Issue 创建不受 PR 权限开关限制）
+            ISSUE_FILE=$(mktemp)
+            {
+              echo "检测到上游 palazik/op13_kernel_6.18 发布新测试版 **$LATEST_TAG**（当前仓库 UPSTREAM_REF 为 \`$CUR_REF\`）。"
+              echo ""
+              echo "同步分支 \`$BRANCH\` 已推送到本仓库（仅将 \`UPSTREAM_REF\` 改为 \`$LATEST_TAG\`），自动创建 PR 未成功，可："
+              echo "1. **[点击这里一键发起 PR]($PR_COMPARE)** 并合并（合并后自动触发云端构建）；或"
+              echo "2. 在仓库 **Settings → Actions → General → Workflow permissions** 勾选 **Allow GitHub Actions to create and approve pull requests**，以后每天检测到新版本会自动创建 PR。"
+              echo ""
+              echo "- [上游代码对比]($COMPARE_LINK)"
+              echo "- [上游 Release 说明]($REL_LINK)"
+            } > "$ISSUE_FILE"
+            # 已有同标题 open issue 时避免重复刷屏
+            if ! gh issue list --repo "${{ github.repository }}" --state open --search "上游 6.18 更新可用：$LATEST_TAG in:title" --json number --jq '.[0].number' | grep -Eq '^[0-9]+$'; then
+              gh issue create --repo "${{ github.repository }}" \
+                --title "上游 6.18 更新可用：$LATEST_TAG（当前 $CUR_REF）" \
+                --body-file "$ISSUE_FILE" || true
+            fi
+          fi
