@@ -77,7 +77,44 @@ def patch_bbg(c):
     if marker not in ktxt:
         ktxt = marker + "\n" + ktxt
     write_lf(kpath, ktxt)
-    print("patch_kernel.py: Baseband-guard installed and added to CONFIG_LSM defaults")
+
+    # 6.18 compat for Baseband-guard's kernel_compat.h:
+    # - blkdev_get_no_open / blkdev_put_no_open lost public prototypes in blkdev.h on 6.18, but are still
+    #   non-static global functions in block/bdev.c (BBG is built-in y, so linking into vmlinux resolves them).
+    # - blkdev_get_no_open() returns NULL on failure, not ERR_PTR: guard !bdev too.
+    hpath = os.path.join(c, "Baseband-guard", "kernel_compat.h")
+    ht = read_lf(hpath)
+    if "k618-bbg: prototypes removed" not in ht:
+        inc_anchor = "#include <linux/blkdev.h>\n"
+        ht = replace_once(
+            ht,
+            inc_anchor,
+            inc_anchor
+            + "/* k618-bbg: prototypes removed from public blkdev.h on 6.18; global symbols in vmlinux */\n"
+            + "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)\n"
+            + "extern struct block_device *blkdev_get_no_open(dev_t dev, bool autoload);\n"
+            + "extern void blkdev_put_no_open(struct block_device *bdev);\n"
+            + "#endif\n",
+            "BBG kernel_compat.h extern prototypes",
+        )
+    call_anchor = (
+        "    bdev = blkdev_get_no_open(dev, true);\n"
+        "#endif\n\n"
+        "    if (IS_ERR(bdev))\n"
+        "        return false;\n"
+    )
+    if call_anchor in ht:
+        ht = replace_once(
+            ht,
+            call_anchor,
+            "    bdev = blkdev_get_no_open(dev, true);\n"
+            "#endif\n\n"
+            "    if (!bdev || IS_ERR(bdev))\n"
+            "        return false;\n",
+            "BBG kernel_compat.h NULL guard",
+        )
+    write_lf(hpath, ht)
+    print("patch_kernel.py: Baseband-guard installed, 6.18 blkdev compat applied, added to CONFIG_LSM defaults")
 
 
 def patch_droidspaces_pid(c):
