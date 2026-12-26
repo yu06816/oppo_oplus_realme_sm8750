@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       latest_tag_now:
-        description: '立即检测上游最新 test-NN 标签，若有更新则推送同步分支并创建 PR'
+        description: '发现更新时创建同步分支和 PR，取消勾选只检查版本'
         required: true
         type: boolean
         default: true
@@ -37,19 +37,21 @@ jobs:
         id: sync
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_ONLY: ${{ github.event_name == 'workflow_dispatch' && !inputs.latest_tag_now }}
         run: |
           set -euo pipefail
-          CUR_REF=$(tr -d '[:space:]' < UPSTREAM_REF)
+          CUR_REF=$(cat UPSTREAM_REF)
+          [[ "$CUR_REF" =~ ^[a-zA-Z0-9._/-]{1,200}$ && "$CUR_REF" != -* && "$CUR_REF" != *..* ]]
           echo "当前仓库 UPSTREAM_REF = $CUR_REF"
 
-          # 取全部 test-NN 标签中数字最大的一个（当前约 50 个标签，per_page=100 一页足够）
-          TAGS_JSON=$(gh api "repos/palazik/op13_kernel_6.18/tags?per_page=100")
-          LATEST_NUM=$(echo "$TAGS_JSON" | jq '[.[].name | select(test("^test-[0-9]+$")) | ltrimstr("test-") | tonumber] | max')
+          LATEST_NUM=$(gh api --paginate "repos/palazik/op13_kernel_6.18/tags?per_page=100" |
+            jq -s '[.[][] | .name | select(test("^test-[0-9]+$")) | ltrimstr("test-") | tonumber] | max')
           LATEST_TAG="test-${LATEST_NUM}"
-          [ -n "$LATEST_NUM" ] && [ "$LATEST_NUM" != "null" ] || { echo "::error::未能解析上游最新 test 标签"; exit 1; }
+          [[ "$LATEST_NUM" =~ ^[0-9]+$ ]] || { echo "::error::未能解析上游最新 test 标签"; exit 1; }
 
           # 直接取该标签对应的 commit sha 用于对比展示（兼容 annotated tag）
           LATEST_COMMIT=$(gh api "repos/palazik/op13_kernel_6.18/commits/${LATEST_TAG}" --jq '.sha')
+          [[ "$LATEST_COMMIT" =~ ^[a-f0-9]{40}$ ]]
 
           NEED_UPDATE=0
           if [[ "$CUR_REF" =~ ^test-([0-9]+)$ ]]; then
@@ -59,7 +61,7 @@ jobs:
             fi
           else
             # 当前固定为分支或 commit：若与最新 test 标签 commit 不一致，建议改为锁定最新 test 标签
-            CUR_SHA=$(gh api "repos/palazik/op13_kernel_6.18/commits/${CUR_REF}" --jq '.sha' 2>/dev/null || echo "")
+            CUR_SHA=$(gh api "repos/palazik/op13_kernel_6.18/commits/${CUR_REF}" --jq '.sha')
             if [ "$CUR_SHA" != "$LATEST_COMMIT" ]; then
               NEED_UPDATE=1
             fi
@@ -78,17 +80,36 @@ jobs:
 
           echo "发现新版本：$LATEST_TAG ($LATEST_COMMIT)，当前为 $CUR_REF"
           BRANCH="sync/upstream-$LATEST_TAG"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
-          printf 'test-%s\n' "$LATEST_NUM" > UPSTREAM_REF
-          git add UPSTREAM_REF
-          git commit -m "chore(upstream): 同步 palazik 6.18 内核至 $LATEST_TAG"
-          git push -f origin "HEAD:refs/heads/$BRANCH"
+          if [[ "$CHECK_ONLY" = true ]]; then
+            echo "检测到 $CUR_REF → $LATEST_TAG，仅检查版本，未修改分支。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" ]]; then
+            echo "已有同步 PR #$pr，保留 $BRANCH 上的全部提交。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          remote=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [[ -n "$remote" ]]; then
+            read -r head _ <<< "$remote"
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/contents/UPSTREAM_REF?ref=$head" --jq '.content' | base64 -d)
+            if [[ "$ref" != "$LATEST_TAG" ]]; then
+              echo "已有分支 $BRANCH 指向其他版本，已停止同步并保留原提交。" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -b "$BRANCH"
+            printf '%s\n' "$LATEST_TAG" > UPSTREAM_REF
+            git add UPSTREAM_REF
+            git commit -m "chore(upstream): 同步 palazik 6.18 内核至 $LATEST_TAG"
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
 
           COMPARE_LINK="https://github.com/palazik/op13_kernel_6.18/compare/${CUR_REF}...${LATEST_TAG}"
           REL_LINK="https://github.com/palazik/op13_kernel_6.18/releases/tag/${LATEST_TAG}"
-          PR_COMPARE="https://github.com/${{ github.repository }}/compare/main...${BRANCH}?expand=1"
+          PR_COMPARE="https://github.com/$GITHUB_REPOSITORY/compare/main...${BRANCH}?expand=1"
 
           BODY_FILE=$(mktemp)
           cat > "$BODY_FILE" <<EOF
@@ -105,7 +126,7 @@ jobs:
           EOF
 
           PR_OK=0
-          if gh pr create --repo "${{ github.repository }}" --base main --head "$BRANCH" \
+          if gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
             --title "chore: 同步上游一加13 6.18内核至 $LATEST_TAG" \
             --body-file "$BODY_FILE"; then
             PR_OK=1
@@ -114,7 +135,7 @@ jobs:
           {
             echo "### 上游 6.18 发现新版本：$LATEST_TAG"
             echo "- 当前 UPSTREAM_REF：**$CUR_REF** → 新版本：**$LATEST_TAG**"
-            echo "- 已推送分支：\`$BRANCH\`（仅修改 UPSTREAM_REF）"
+            echo "- 同步分支：\`$BRANCH\`"
             if [ "$PR_OK" -eq 1 ]; then
               echo "- 已自动创建 Pull Request，请到 Pull requests 页面审阅合并"
             else
@@ -137,10 +158,13 @@ jobs:
               echo "- [上游代码对比]($COMPARE_LINK)"
               echo "- [上游 Release 说明]($REL_LINK)"
             } > "$ISSUE_FILE"
-            # 已有同标题 open issue 时避免重复刷屏
-            if ! gh issue list --repo "${{ github.repository }}" --state open --search "上游 6.18 更新可用：$LATEST_TAG in:title" --json number --jq '.[0].number' | grep -Eq '^[0-9]+$'; then
-              gh issue create --repo "${{ github.repository }}" \
+            if ! issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "上游 6.18 更新可用：$LATEST_TAG in:title" --json number --jq '.[0].number // empty'); then
+              echo "无法查询 Issue，PR 和备用提醒均未确认送达。" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            if [[ -z "$issue" ]]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" \
                 --title "上游 6.18 更新可用：$LATEST_TAG（当前 $CUR_REF）" \
-                --body-file "$ISSUE_FILE" || true
+                --body-file "$ISSUE_FILE" || { echo "无法创建 PR 或 Issue，请使用上方链接。" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
             fi
           fi

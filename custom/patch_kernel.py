@@ -33,25 +33,31 @@ def patch_bbg(c):
     marker = "# custom-6.18 bbg-lsm"
     kpath = os.path.join(c, "security", "Kconfig")
 
-    if not os.path.lexists(os.path.join(c, "security", "baseband-guard")):
-        print("patch_kernel.py: fetching and running Baseband-guard setup.sh ...", flush=True)
-        setup_path = os.path.join(c, ".bbg-setup.sh")
-        subprocess.run(
-            ["curl", "-fsSL", "--retry", "3",
-             "https://raw.githubusercontent.com/cctv18/Baseband-guard/master/setup.sh",
-             "-o", setup_path],
-            check=True,
-        )
-        try:
-            bash_bin = os.environ.get("BASH", "bash")
-            subprocess.run([bash_bin, ".bbg-setup.sh"], cwd=c, check=True)
-        finally:
-            if os.path.exists(setup_path):
-                os.remove(setup_path)
+    # The locked checkout is fetched alongside the other sources. Only integrate
+    # the modern LSM path used by 6.18, without running a remote setup script.
+    src = os.path.join(os.path.dirname(c), "Baseband-guard")
+    link = os.path.join(c, "security", "baseband-guard")
+    if not os.path.isfile(os.path.join(src, "Kconfig")):
+        raise SystemExit("patch_kernel.py: missing pinned Baseband-guard checkout")
+    if "#define DEFINE_LSM(lsm)" not in read_lf(os.path.join(c, "include", "linux", "lsm_hooks.h")):
+        raise SystemExit("patch_kernel.py: expected modern LSM infrastructure")
+    if not os.path.lexists(link):
+        os.symlink(os.path.relpath(src, os.path.dirname(link)), link)
+    if not os.path.islink(link) or not os.path.samefile(link, src):
+        raise SystemExit("patch_kernel.py: unexpected security/baseband-guard source")
+    mk = os.path.join(c, "security", "Makefile")
+    make = read_lf(mk)
+    entry = "obj-$(CONFIG_BBG) += baseband-guard/"
+    if entry not in make.splitlines():
+        write_lf(mk, make.rstrip("\n") + "\n" + entry + "\n")
 
     ktxt = read_lf(kpath)
-    if "security/baseband-guard/Kconfig" not in ktxt:
-        raise SystemExit("patch_kernel.py: Baseband-guard Kconfig source line missing in security/Kconfig")
+    source = 'source "security/baseband-guard/Kconfig"'
+    if source not in ktxt.splitlines():
+        last = ktxt.rfind("\nendmenu")
+        if last < 0:
+            raise SystemExit("patch_kernel.py: security/Kconfig endmenu missing")
+        ktxt = ktxt[:last] + "\n" + source + ktxt[last:]
 
     if "baseband_guard" not in ktxt[ktxt.find("config LSM"):]:
         m = re.search(r"(?m)^config LSM\n", ktxt)
@@ -82,7 +88,7 @@ def patch_bbg(c):
     # - blkdev_get_no_open / blkdev_put_no_open lost public prototypes in blkdev.h on 6.18, but are still
     #   non-static global functions in block/bdev.c (BBG is built-in y, so linking into vmlinux resolves them).
     # - blkdev_get_no_open() returns NULL on failure, not ERR_PTR: guard !bdev too.
-    hpath = os.path.join(c, "Baseband-guard", "kernel_compat.h")
+    hpath = os.path.join(src, "kernel_compat.h")
     ht = read_lf(hpath)
     if "k618-bbg: prototypes removed" not in ht:
         inc_anchor = "#include <linux/blkdev.h>\n"
@@ -118,86 +124,50 @@ def patch_bbg(c):
     # BBG's sources have non-static helpers without prototypes (warnings treated as errors by GKI's -Werror).
     # Scope -Wno-error strictly to BBG's own two kbuild Makefiles (kernel and vendor flags untouched).
     for mk_rel in ("Makefile", os.path.join("tracing", "Makefile")):
-        mp = os.path.join(c, "Baseband-guard", mk_rel)
+        mp = os.path.join(src, mk_rel)
         mt = read_lf(mp)
+        # A pinned checkout already has the commit and remote used by this Makefile.
+        mt = mt.replace("$(shell cd $(BBG_DIR) && test -f .git/shallow && $(GIT_BIN) fetch --unshallow)\n", "")
         if "# k618-bbg: local -Wno-error" not in mt:
             mt = mt.rstrip("\n") + "\n\n# k618-bbg: local -Wno-error\nccflags-y += -Wno-error\n"
-            write_lf(mp, mt)
+        write_lf(mp, mt)
     print("patch_kernel.py: Baseband-guard installed, 6.18 compat applied, added to CONFIG_LSM defaults")
 
 
 def patch_droidspaces_pid(c):
-    p = os.path.join(c, "kernel", "pid.c")
-    t = read_lf(p)
-    if "custom-6.18 droidspaces ghost-task" in t:
-        return
-
-    fn_old = (
-        "struct task_struct *find_task_by_vpid(pid_t vnr)\n"
-        "{\n"
-        "\treturn find_task_by_pid_ns(vnr, task_active_pid_ns(current));\n"
-        "}\n"
-    )
-    fn_new = (
-        "/* custom-6.18 droidspaces ghost-task: oplus_bsp_midas container PID lookup guard */\n"
-        "#include <linux/module.h>\n"
-        "#include <linux/string.h>\n"
-        "#include <linux/sched.h>\n"
-        "#include <linux/init_task.h>\n"
-        "#include <linux/sched/task.h>\n"
-        "#include <linux/refcount.h>\n"
-        "\n"
-        "static struct task_struct ghost_task;\n"
-        "static bool ghost_task_ready;\n"
-        "\n"
-        "#define ghost_set_usage(target, value) _Generic((target), \\\n"
-        "\trefcount_t: refcount_set, \\\n"
-        "\tatomic_t:   atomic_set    \\\n"
-        ")(&(target), (value))\n"
-        "\n"
-        "static void __init init_ghost_task(void)\n"
-        "{\n"
-        "\tmemcpy(&ghost_task, &init_task, sizeof(struct task_struct));\n"
-        "\tstrscpy(ghost_task.comm, \"ghost-task-sentinel\", TASK_COMM_LEN);\n"
-        "\tghost_task.pid = -1;\n"
-        "\tghost_task.tgid = -1;\n"
-        "\tghost_set_usage(ghost_task.usage, 1000);\n"
-        "\tghost_task_ready = true;\n"
-        "}\n"
-        "\n"
-        "struct task_struct *find_task_by_vpid(pid_t vnr)\n"
-        "{\n"
-        "\tstruct task_struct *task;\n"
-        "\tstruct module *mod;\n"
-        "\tunsigned long caller_ip = _RET_IP_;\n"
-        "\n"
-        "\ttask = find_task_by_pid_ns(vnr, task_active_pid_ns(current));\n"
-        "\tif (unlikely(!task)) {\n"
-        "\t\tpreempt_disable();\n"
-        "\t\tmod = __module_address(caller_ip);\n"
-        "\t\tif (mod && strcmp(mod->name, \"oplus_bsp_midas\") == 0) {\n"
-        "\t\t\tpreempt_enable();\n"
-        "\t\t\treturn ghost_task_ready ? &ghost_task : &init_task;\n"
-        "\t\t}\n"
-        "\t\tpreempt_enable();\n"
-        "\t}\n"
-        "\n"
-        "\treturn task;\n"
-        "}\n"
-    )
-    t = replace_once(t, fn_old, fn_new, "find_task_by_vpid")
-
-    pid_init = t.find("void __init pid_idr_init(void)\n{\n")
-    if pid_init < 0:
-        raise SystemExit("patch_kernel.py: pid_idr_init not found")
-    # Anchor on the BUILD_BUG_ON comment (preserved by upstream perf_tune.py's sheaves edit)
-    c_anchor = "\t/* Verify no one has done anything silly: */\n\tBUILD_BUG_ON(PID_MAX_LIMIT >= PIDNS_ADDING);"
-    c_pos = t.find(c_anchor, pid_init)
-    if c_pos < 0 or c_pos - pid_init > 600:
-        raise SystemExit("patch_kernel.py: pid_idr_init body anchor not found within expected range")
-    t = t[:c_pos] + "\tinit_ghost_task();\n" + t[c_pos:]
-    write_lf(p, t)
-    print("patch_kernel.py: Droidspaces oplus_bsp_midas ghost-task guard applied")
+    # Midas already holds the task. A global numeric TGID may refer to an
+    # unrelated process in current's PID namespace. Copy under the RCU lock.
+    root = os.path.join(os.path.dirname(c), "mods8750", "vendor", "oplus", "kernel")
+    matched = 0
+    for group in ("cpu", "power"):
+        for version in ("v1", "v1_gki", "v2"):
+            v2 = version == "v2"
+            path = os.path.join(root, group, "midas", version, "midas_cpu.c" if v2 else "midas_ioctl.c")
+            if not os.path.isfile(path):
+                continue
+            text = read_lf(path)
+            entry = ("buf->" if v2 else "midas_mmap_buf.") + "entrys[i]"
+            dest = entry + (".name[ID_TGID]" if v2 else ".tgid_name")
+            old = (
+                "\t\trcu_read_lock();\n"
+                f"\t\ttask = find_task_by_vpid({entry}.id[ID_TGID]);\n"
+                "\t\trcu_read_unlock();\n"
+                + ("\n\t\tif (task != NULL)\n\t\t    " if version == "v1" else "\t\t")
+                + f"strncpy({dest}, task->comm, TASK_COMM_LEN);"
+            )
+            new = (
+                "\t\trcu_read_lock();\n"
+                "\t\ttask = READ_ONCE(p->group_leader);\n"
+                f"\t\tget_task_comm({dest}, task ? task : p);\n"
+                "\t\trcu_read_unlock();"
+            )
+            if new not in text:
+                text = replace_once(text, old, new, f"Midas {group}/{version}")
+                write_lf(path, text)
+            matched += 1
+    if not matched:
+        raise SystemExit("patch_kernel.py: no Midas sources found")
+    print(f"patch_kernel.py: Midas group leader lookup applied to {matched} source files")
 
 
 def patch_evdi(c):

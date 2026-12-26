@@ -71,6 +71,16 @@ on:
     paths:
       - UPSTREAM_REF
 
+# Both jobs take options from the event, never from the downloaded artifact.
+env:
+  OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
+  OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
+  OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
+  OP13_KSU_TYPE: ${{ inputs.ksu_type || 'ksu' }}
+  OP13_BBG: ${{ (github.event_name == 'push' || inputs.baseband_guard) && '1' || '0' }}
+  OP13_DROIDSPACES: ${{ inputs.droidspaces_enable || 'false' }}
+  RELEASE_BOOT_IMG: ${{ inputs.release_boot_img && '1' || '0' }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -78,39 +88,40 @@ jobs:
     permissions:
       contents: read
       actions: write
+    outputs:
+      upstream_ref: ${{ steps.params.outputs.upstream_ref }}
+      upstream_sha: ${{ steps.upstream.outputs.upstream_sha }}
+      kernel_release: ${{ steps.pack_rel.outputs.kernel_release }}
     env:
       TZ: Asia/Shanghai
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 9G
       CCACHE_COMPRESS: 'true'
-      OP13_LOGGER: ${{ inputs.logger && '1' || '0' }}
-      OP13_PERF: ${{ (github.event_name == 'push' || inputs.perf) && '1' || '0' }}
-      OP13_MEMCOMP: ${{ inputs.memcomp && '1' || '0' }}
-      OP13_KSU_TYPE: ${{ inputs.ksu_type || 'ksu' }}
-      OP13_BBG: ${{ (github.event_name == 'push' || inputs.baseband_guard) && '1' || '0' }}
-      OP13_DROIDSPACES: ${{ inputs.droidspaces_enable || 'false' }}
-      RELEASE_BOOT_IMG: ${{ inputs.release_boot_img && '1' || '0' }}
     steps:
     - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
     - name: 参数检查与缓存处理
       id: params
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        INPUT_UP_REF: ${{ inputs.upstream_ref }}
+        INPUT_SUFFIX: ${{ inputs.kernel_suffix }}
+        CLEAN_CCACHE: ${{ inputs.clean_ccache }}
       run: |
         set -e
-        UP_REF="${{ inputs.upstream_ref }}"
+        UP_REF="$INPUT_UP_REF"
         if [ -z "$UP_REF" ]; then
-          UP_REF=$(tr -d '[:space:]' < UPSTREAM_REF)
+          UP_REF=$(cat UPSTREAM_REF)
         fi
-        if ! echo "$UP_REF" | grep -Eq '^[a-zA-Z0-9._/-]+$' || [[ "$UP_REF" == -* ]] || [[ "$UP_REF" == *..* ]]; then
-          echo "::error::非法的 upstream_ref: $UP_REF"
+        if [[ ! "$UP_REF" =~ ^[a-zA-Z0-9._/-]{1,200}$ || "$UP_REF" == -* || "$UP_REF" == *..* ]]; then
+          echo "::error::非法的 upstream_ref"
           exit 1
         fi
-        SUFFIX="${{ inputs.kernel_suffix }}"
-        SUFFIX="${SUFFIX#-}"
+        SUFFIX="${INPUT_SUFFIX#-}"
         if [ -n "$SUFFIX" ]; then
-          if ! echo "$SUFFIX" | grep -Eq '^[a-zA-Z0-9._-]{1,50}$'; then
-            echo "::error::kernel_suffix 只能包含字母/数字/点/下划线/连字符且不超过50字符: $SUFFIX"
+          if [[ ! "$SUFFIX" =~ ^[a-zA-Z0-9._-]{1,50}$ ]]; then
+            echo "::error::kernel_suffix 只能包含字母/数字/点/下划线/连字符且不超过50字符"
             exit 1
           fi
           KNAME="-$SUFFIX"
@@ -122,6 +133,7 @@ jobs:
           exit 1
         fi
         echo "UP_REF=$UP_REF" >> "$GITHUB_ENV"
+        echo "upstream_ref=$UP_REF" >> "$GITHUB_OUTPUT"
         echo "CUSTOM_KNAME=$KNAME" >> "$GITHUB_ENV"
 
         {
@@ -133,15 +145,17 @@ jobs:
           echo "- 内核 LOCALVERSION: **$KNAME** / 附带 boot-full.img: **${RELEASE_BOOT_IMG}**"
         } >> "$GITHUB_STEP_SUMMARY"
 
-        if [ "${{ inputs.clean_ccache }}" = "true" ]; then
+        if [ "$CLEAN_CCACHE" = "true" ]; then
           echo "正在清理仓库内所有 ccache-* 缓存..."
-          ids=$(gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("ccache-")) | .id' || true)
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("ccache-")) | .id')
           for id in $ids; do
+            [[ "$id" =~ ^[0-9]+$ ]]
             echo "删除缓存 $id"
-            gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" || true
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
           done
         fi
     - name: 拉取上游仓库并注入定制钩子
+      id: upstream
       run: |
         set -e
         # 使用极短路径 /tmp/op13：qcacld 编译命令的 -I 路径极多，路径前缀过长会撞 Linux 单参数 128KB 上限（Argument list too long）
@@ -153,7 +167,7 @@ jobs:
         git -C "$UP_DIR" fetch -q --depth 1 origin "$UP_REF"
         git -C "$UP_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
         UP_SHA=$(git -C "$UP_DIR" rev-parse HEAD)
-        echo "UP_SHA=$UP_SHA" >> "$GITHUB_ENV"
+        echo "upstream_sha=$UP_SHA" >> "$GITHUB_OUTPUT"
         echo "上游 palazik/op13_kernel_6.18 提交: $UP_SHA (目录 $UP_DIR)"
 
         # 复制本仓库定制脚本到上游目录并注入钩子（锚点不符立即失败，不会浪费后续拉取与编译时间）
@@ -190,7 +204,8 @@ jobs:
         echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
         sudo apt-get update -qq
         sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio lz4 zstd \
-          ccache kmod python3 clang-22 lld-22 llvm-22 zip unzip qemu-user-static
+          ccache kmod python3 python3-yaml jq clang-22 lld-22 llvm-22 zip unzip qemu-user-static
+        /usr/bin/python3 -B -m unittest discover -s tests -v
         /usr/lib/llvm-22/bin/clang --version | head -1
         # pahole (the kernel's BTF): Ubuntu 24.04's 1.25 stops at 4096 per-CPU variables and writes
         # BTF 6.18's resolve_btfids refuses ("load BTF from vmlinux.unstripped: Invalid argument",
@@ -220,7 +235,16 @@ jobs:
         rustc --version; bindgen --version
     - name: Sources (拉取内核与各驱动源码)
       working-directory: /tmp/op13
-      run: bash scripts/fetch.sh
+      run: |
+        set -euo pipefail
+        bash scripts/fetch.sh
+        pinned=(src/hmbird)
+        if [[ "$OP13_BBG" = 1 ]]; then pinned+=(src/Baseband-guard); fi
+        for path in "${pinned[@]}"; do
+          sha=$(awk -v p="$path" '$1 == p && $2 == "commit:" $3 {print $3}' src/pins.lock)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$sha" = "$(git -C "$path" rev-parse HEAD)" ]] ||
+            { echo "::error::$path 与 pins.lock 不符"; exit 1; }
+        done
     - name: 准备内置 KernelSU 分支源码
       working-directory: /tmp/op13
       run: bash tools/custom/setup_ksu.sh
@@ -256,7 +280,13 @@ jobs:
     - name: Build every other OnePlus driver (from OnePlus' Bazel definitions) and WALT
       id: vendor
       continue-on-error: true
-      run: bash scripts/build_vendor.sh
+      run: |
+        set -euo pipefail
+        bash scripts/build_vendor.sh
+        # Upstream allows an unsuccessful HMBird build to retain the OP13 stub.
+        test -s out/waltmods/oplus_bsp_sched_ext.ko
+        test ! -e out/vendormods/oplus_bsp_sched_ext.ko
+        grep -Fq 'oplus_bsp_sched_ext: built (HMBird II,' out/vendor-log/hmbird.txt
       working-directory: /tmp/op13
     - name: Display driver (the OnePlus 13's, with OnePlus' extension)
       id: display
@@ -275,7 +305,8 @@ jobs:
       run: |
         (while sleep 120; do echo "mem: $(free -m | awk '/^Mem/{print "used " $3 "M avail " $7 "M"} /^Swap/{print "swap " $3 "M"}' | paste -sd' ')" \
           "top: $(ps -eo rss=,comm= --sort=-rss | head -2 | awk '{printf "%s %dM; ", $2, $1/1024}')"; done) &
-        trap "kill $! 2>/dev/null" EXIT
+        monitor=$!
+        trap 'kill "$monitor" 2>/dev/null || true' EXIT
         bash scripts/build_bootimg.sh
       working-directory: /tmp/op13
     - name: AnyKernel3 zip
@@ -286,6 +317,7 @@ jobs:
         [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || sudo systemctl restart systemd-binfmt || true
         [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || { echo "::error::no qemu-aarch64 binfmt"; exit 1; }
         bash scripts/build_ak3.sh
+        bash "$GITHUB_WORKSPACE/tests/test_installer.sh" out/boot/AnyKernel3-op13.zip
         bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip
         bash scripts/test_ak3.sh out/boot/AnyKernel3-op13.zip out/boot/boot-full.img
       working-directory: /tmp/op13
@@ -294,22 +326,20 @@ jobs:
       run: |
         ccache -s || true
         mkdir -p dist/gki dist/soc dist/logs
-        cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+        cp out/gki/arch/arm64/boot/Image out/gki/Module.symvers \
           out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
-        [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+        cp out/gki/.config dist/gki/base.config 2>/dev/null || true
+        cp out/boot/kernel.config dist/gki/ 2>/dev/null || true
+        cp -r out/gki-staging dist/gki/ 2>/dev/null || true
         find src/soc -name '*.ko' -exec cp {} dist/soc/ \; 2>/dev/null || true
         cp src/soc/Module.symvers dist/soc/ 2>/dev/null || true
-        mkdir -p dist/tp && cp out/tpmods/*.ko dist/tp/ 2>/dev/null || true
-        cp -r out/tp-log dist/logs/ 2>/dev/null || true
-        mkdir -p dist/oplus && cp out/oplusmods/*.ko dist/oplus/ 2>/dev/null || true
-        cp -r out/oplus-log dist/logs/ 2>/dev/null || true
-        mkdir -p dist/extra && cp out/extramods/*.ko dist/extra/ 2>/dev/null || true
-        cp -r out/extra-log dist/logs/ 2>/dev/null || true
-        mkdir -p dist/vendor && cp out/vendormods/*.ko dist/vendor/ 2>/dev/null || true
-        cp -r out/vendor-log dist/logs/ 2>/dev/null || true
-        mkdir -p dist/walt && cp out/waltmods/*.ko dist/walt/ 2>/dev/null || true
-        cp -r out/walt-log dist/logs/ 2>/dev/null || true
-        cp -r out/display-log dist/logs/ 2>/dev/null && rm -f dist/logs/display-log/*.ko || true
+        for group in tp oplus extra vendor walt; do
+          mkdir -p "dist/$group"
+          cp "out/${group}mods/"*.ko "dist/$group/" 2>/dev/null || true
+          cp -r "out/$group-log" dist/logs/ 2>/dev/null || true
+        done
+        cp -r out/display-log dist/logs/ 2>/dev/null || true
+        rm -f dist/logs/display-log/*.ko
         cp out/vendor/modules.json out/vendor/plan.txt dist/logs/ 2>/dev/null || true
         cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
         cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
@@ -318,8 +348,9 @@ jobs:
         cp out/boot/*.zip dist/ 2>/dev/null || true
         cp src/pins.lock dist/logs/ 2>/dev/null || true
         cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
-        cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
-        echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
+        mkdir -p dist/layer-modules
+        find out/boot/stage/rd-full/lib/modules -type f ! -name '*.ko' -exec cp {} dist/layer-modules/ \; 2>/dev/null || true
+        echo "soc modules: $(find dist/soc -name '*.ko' | wc -l), techpack modules: $(find dist/tp -name '*.ko' | wc -l)"
         du -sh dist/*
       working-directory: /tmp/op13
     - uses: actions/upload-artifact@v4
@@ -340,10 +371,21 @@ jobs:
         done
         [ -f dist/AnyKernel3-op13.zip ] || { echo "::error::no AnyKernel3-op13.zip"; fail=1; }
         # no OnePlus driver silently from the OnePlus 15 tree unless reviewed (scripts/check_op15_fallback.sh)
-        bash scripts/check_op15_fallback.sh || fail=1
+        set -o pipefail
+        bash scripts/check_op15_fallback.sh | tee out/boot/fallback.txt || fail=1
         [ -z "$fail" ] && echo "every step built; the AnyKernel3 zip is there"
         [ -z "$fail" ]
       working-directory: /tmp/op13
+    - name: 核对最终内核配置、驱动层与 HMBird 来源
+      working-directory: /tmp/op13
+      run: |
+        set -euo pipefail
+        # sign-file appends the signature after stripping. Compare its unsigned prefix.
+        source scripts/env.sh
+        sched=oplus_bsp_sched_ext.ko
+        llvm-strip --strip-debug -o out/boot/hmbird.stripped "out/waltmods/$sched"
+        cmp -n "$(stat -c %s out/boot/hmbird.stripped)" out/boot/hmbird.stripped "out/boot/stage/rd-full/lib/modules/$sched"
+        python3 -I tools/custom/verify_image.py
     - name: 整理发布产物
       id: pack_rel
       if: success()
@@ -353,45 +395,18 @@ jobs:
         OUT="$GITHUB_WORKSPACE/out-release"
         rm -rf "$OUT" && mkdir -p "$OUT"
         REL_VER=$(cat out/gki/include/config/kernel.release)
-        case "${OP13_KSU_TYPE}" in
-          ksu) KSU_LABEL="KSU-Official" ;;
-          bakasu) KSU_LABEL="BakaSU" ;;
-          ksunext) KSU_LABEL="KSUNext" ;;
-          none) KSU_LABEL="NoKSU" ;;
-        esac
-        FTAGS=""
-        [ "${OP13_BBG}" = 1 ] && FTAGS="${FTAGS}-BBG" || true
-        [ "${OP13_DROIDSPACES}" = "standard" ] && FTAGS="${FTAGS}-DSS" || true
-        [ "${OP13_DROIDSPACES}" = "extend" ] && FTAGS="${FTAGS}-DSSext" || true
-        [ "${OP13_PERF}" != 1 ] && FTAGS="${FTAGS}-noperf" || true
-        [ "${OP13_LOGGER}" = 1 ] && FTAGS="${FTAGS}-logger" || true
-        AK3_NAME="AnyKernel3_${KSU_LABEL}_${REL_VER}${FTAGS}.zip"
-        cp -f out/boot/AnyKernel3-op13.zip "$OUT/$AK3_NAME"
-        cp -f out/gki/.config "$OUT/kernel.config"
+        [[ "$REL_VER" =~ ^6\.18\.[0-9]{1,6}-[a-zA-Z0-9._-]{1,50}$ ]]
+        echo "kernel_release=$REL_VER" >> "$GITHUB_OUTPUT"
+        cp out/boot/AnyKernel3-op13.zip "$OUT/"
+        cp out/boot/kernel.config out/boot/module-report.txt "$OUT/"
         cp -f src/pins.lock "$OUT/pins.lock"
-        cp -f out/ksu-info.txt "$OUT/ksu-info.txt" || true
+        cp out/ksu-info.txt "$OUT/ksu-info.txt"
         if [ -f out/gki-build.log ]; then
           grep -iE 'KernelSU.*(version|tag|commit)' out/gki-build.log | tail -5 >> "$OUT/ksu-info.txt" || true
         fi
         if [ "${RELEASE_BOOT_IMG}" = 1 ]; then
           cp -f out/boot/boot-full.img "$OUT/boot-full.img"
         fi
-        {
-          printf 'REL_VER=%q\n' "$REL_VER"
-          printf 'UP_REF=%q\n' "$UP_REF"
-          printf 'UP_SHA=%q\n' "$UP_SHA"
-          printf 'UP_SHORT=%q\n' "${UP_SHA:0:7}"
-          printf 'CUSTOM_KNAME=%q\n' "${CUSTOM_KNAME}"
-          printf 'OP13_KSU_TYPE=%q\n' "${OP13_KSU_TYPE}"
-          printf 'KSU_LABEL=%q\n' "$KSU_LABEL"
-          printf 'AK3_NAME=%q\n' "$AK3_NAME"
-          printf 'OP13_BBG=%q\n' "${OP13_BBG}"
-          printf 'OP13_DROIDSPACES=%q\n' "${OP13_DROIDSPACES}"
-          printf 'OP13_PERF=%q\n' "${OP13_PERF}"
-          printf 'OP13_LOGGER=%q\n' "${OP13_LOGGER}"
-          printf 'OP13_MEMCOMP=%q\n' "${OP13_MEMCOMP}"
-          printf 'RELEASE_BOOT_IMG=%q\n' "${RELEASE_BOOT_IMG}"
-        } > "$OUT/meta.env"
         ls -lh "$OUT"
     - name: 上传 Release 工件
       if: success()
@@ -403,6 +418,7 @@ jobs:
   release:
     name: 发布 GitHub Release
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -411,32 +427,66 @@ jobs:
       with:
         name: release-files
         path: release_files
-    - name: 创建 Release 并上传刷机包
+    - name: 核验发布文件和构建信息，生成发布说明
+      id: notes
       env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        UP_REF: ${{ needs.build.outputs.upstream_ref }}
+        UP_SHA: ${{ needs.build.outputs.upstream_sha }}
+        REL_VER: ${{ needs.build.outputs.kernel_release }}
+        INPUT_SUFFIX: ${{ inputs.kernel_suffix }}
       run: |
         set -euo pipefail
-        cd release_files
-        source ./meta.env
+        # Treat all build outputs as untrusted data. Never execute a downloaded file.
+        [[ "$UP_REF" =~ ^[a-zA-Z0-9._/-]{1,200}$ && "$UP_REF" != -* && "$UP_REF" != *..* ]]
+        [[ "$UP_SHA" =~ ^[a-f0-9]{40}$ ]]
+        [[ "$REL_VER" =~ ^6\.18\.[0-9]{1,6}-[a-zA-Z0-9._-]{1,50}$ ]]
+        SUFFIX="${INPUT_SUFFIX#-}"
+        CUSTOM_KNAME="-${SUFFIX:-palaziks.ShiftPorts}"
+        [[ "${REL_VER#*-}" = "${CUSTOM_KNAME#-}" ]]
+        UP_SHORT=${UP_SHA:0:7}
+
+        expected=(AnyKernel3-op13.zip kernel.config pins.lock ksu-info.txt module-report.txt)
+        if [[ "$RELEASE_BOOT_IMG" = 1 ]]; then expected+=(boot-full.img); fi
+        shopt -s nullglob dotglob
+        files=(release_files/*)
+        [[ ${#files[@]} -eq ${#expected[@]} ]] || { echo "::error::发布工件文件数量异常"; exit 1; }
+        for name in "${expected[@]}"; do
+          file="release_files/$name"
+          [[ -f "$file" && ! -L "$file" && -s "$file" ]] || { echo "::error::缺失或非法的 $name"; exit 1; }
+        done
+
+        case "$OP13_KSU_TYPE" in
+          ksu) KSU_LABEL=KSU-Official; KSU_DESC="官方原版 KernelSU (tiann/KernelSU)"; MANAGER=tiann/KernelSU ;;
+          bakasu) KSU_LABEL=BakaSU; KSU_DESC="BakaSU（默认 Tracepoint 钩子）"; MANAGER=Baka-SU/BakaSU ;;
+          ksunext) KSU_LABEL=KSUNext; KSU_DESC="KernelSU-Next（官方 dev 分支）"; MANAGER=KernelSU-Next/KernelSU-Next ;;
+          none) KSU_LABEL=NoKSU; KSU_DESC="无内置 KernelSU" ;;
+          *) exit 1 ;;
+        esac
+        FTAGS=""
+        if [[ "$OP13_BBG" = 1 ]]; then FTAGS+="-BBG"; fi
+        case "$OP13_DROIDSPACES" in
+          false) ;;
+          standard) FTAGS+="-DSS" ;;
+          extend) FTAGS+="-DSSext" ;;
+          *) exit 1 ;;
+        esac
+        if [[ "$OP13_PERF" = 0 ]]; then FTAGS+="-noperf"; fi
+        if [[ "$OP13_LOGGER" = 1 ]]; then FTAGS+="-logger"; fi
+        AK3_NAME="AnyKernel3_${KSU_LABEL}_${REL_VER}${FTAGS}.zip"
+        mv release_files/AnyKernel3-op13.zip "release_files/$AK3_NAME"
         TIME_FORM=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')
         TAG_TIME=$(TZ='Asia/Shanghai' date +'%y%m%d%H%M%S')
         REF_SLUG=$(printf '%s' "$UP_REF" | tr -c 'a-zA-Z0-9._-' '_')
         TAG="OP13-6.18-${REF_SLUG}-${TAG_TIME}"
         TITLE="一加13 6.18内核 | ${UP_REF} | ${KSU_LABEL} | ${REL_VER}"
 
-        KSU_DESCRIBE=$(sed -n 's/^describe=//p' ksu-info.txt 2>/dev/null || true)
-        KSU_MANAGER_URL=$(sed -n 's/^manager_url=//p' ksu-info.txt 2>/dev/null || true)
-
-        case "${OP13_KSU_TYPE}" in
-          ksu) KSU_DESC="官方原版 KernelSU (tiann/KernelSU)" ;;
-          bakasu) KSU_DESC="BakaSU（默认 Tracepoint 钩子）" ;;
-          ksunext) KSU_DESC="KernelSU-Next（官方 dev 分支）" ;;
-          none) KSU_DESC="无内置 KernelSU" ;;
-        esac
-
+        KSU_DESCRIBE=""
         if [ "${OP13_KSU_TYPE}" = "none" ]; then
           KSU_INSTALL_MD="本包未内置 KernelSU，仅提供纯净 6.18 内核与内置驱动层（NoMount/fgetpriority 代码仍在内核中但无 KSU 用户态）。"
         else
+          KSU_DESCRIBE=$(sed -n 's/^describe=//p' release_files/ksu-info.txt)
+          [[ "$KSU_DESCRIBE" =~ ^[a-zA-Z0-9._/+~-]{1,128}$ ]] || { echo "::error::非法 KSU 版本"; exit 1; }
+          KSU_MANAGER_URL="https://github.com/$MANAGER/releases"
           KSU_INSTALL_MD="内核已内置 **${KSU_DESC}**，开机后无需修补 init_boot，安装对应管理器即可使用 Root：
         - 管理器下载：${KSU_MANAGER_URL}
         - 内核已内置 NoMount 与 fgetpriority，并开启 tmpfs XATTR/ACL。若使用 NoMount 请在 KernelSU 管理器中安装其元模块（meta module）：[NoMount releases](https://github.com/maxsteeel/nomount/releases)；也可按个人习惯使用 mountify、meta-overlayfs、hybrid mount 等元模块。"
@@ -445,27 +495,25 @@ jobs:
         DSS_MD=""
         if [ "${OP13_DROIDSPACES}" != "false" ]; then
           DSS_MD="### Droidspaces 容器支持
-        - 当前模式：**${OP13_DROIDSPACES}**（已开启 PID_NS / USER_NS / IPC_NS / SYSVIPC / POSIX_MQUEUE / NTSync 与 oplus_bsp_midas 空指针保护）。"
+        - 当前模式：**${OP13_DROIDSPACES}**（已开启 PID_NS / USER_NS / IPC_NS / SYSVIPC / POSIX_MQUEUE / NTSync，Midas 从目标线程组读取进程名）。"
           if [ "${OP13_DROIDSPACES}" = "extend" ]; then
             DSS_MD="${DSS_MD}
-        - extend 模式额外编译了 Lindroid EVDI 虚拟显示驱动与虚拟 HCI 支持（6.18 属实验性支持，使用前建议充分测试）。"
+        - extend 模式内置 Lindroid EVDI，将 hci_vhci 加入启动清单。虚拟显示与 /dev/vhci 的实际可用性仍需真机验证。"
           fi
         fi
 
         BOOT_MD=""
-        if [ -f boot-full.img ]; then
+        if [[ "$RELEASE_BOOT_IMG" = 1 ]]; then
           BOOT_MD="### 关于附件 boot-full.img（默认不建议刷入）
-        boot-full.img 带有固定安全补丁级别 **2026-12-01** 的 AVB footer。在低于 ColorOS 17.0.2.300 的 ROM 上，一旦启动过它，keystore 补丁级别会升到 2026-12-01，之后再刷回旧补丁级别的官方原版 boot 会因降级无法解密 /data 而进 recovery！
-        - 若确需使用/回退，请先用上游 [scripts/stock_boot.sh](https://github.com/palazik/op13_kernel_6.18/blob/main/scripts/stock_boot.sh) 给官方原版 boot.img 赋予相同补丁级别（生成 boot-spl2026-12-01.img）。
-        - 强烈建议日常只刷本 Release 的 AnyKernel3 zip（保留你手机当前 boot 的安全补丁级别）。"
+        完整镜像自带安全补丁级别（SPL），可能与当前 ROM 不匹配。启动更高 SPL 的镜像后，部分密钥可能升级，回退时可能无法解密 /data。即使只用 fastboot boot 临时启动，也无法排除持久状态发生变化的风险。"
         fi
 
         cat > release_notes.md <<EOF
-        ### 📱 一加 13（PJZ110 等 SM8750）Linux 6.18 内核 | 云端构建信息
+        ### 📱 一加 13 专用 Linux 6.18 内核 | 云端构建信息
 
         - 内核版本：**${REL_VER}**
         - 上游基准：[palazik/op13_kernel_6.18](https://github.com/palazik/op13_kernel_6.18) **${UP_REF}**（commit ${UP_SHORT}，构建于 ${TIME_FORM}，北京时间）
-        - 本仓库：https://github.com/${{ github.repository }}
+        - 本仓库：https://github.com/$GITHUB_REPOSITORY
         - Root / KSU：**${KSU_DESC}**（内置源码标识：${KSU_DESCRIBE:-无}）
         - 性能调优 perf（AutoFDO / Oryon 优化 / ADIOS 默认 IO 调度 / BBRv3+fq / NEON LZ4 / f2fs 调优等）：**${OP13_PERF}**
         - 防格基带保护 BBG：**${OP13_BBG}** | Droidspaces：**${OP13_DROIDSPACES}**
@@ -479,12 +527,14 @@ jobs:
 
         ---
 
-        ### 📦 安装方法（推荐 AnyKernel3 zip，保留原 boot 安全补丁级别）
+        ### 📦 安装 AnyKernel3 zip
 
-        本包只替换你手机当前 boot 里的内核：保留原 boot 头部、AVB footer 与安全补丁级别（SPL），不会因为 keystore 补丁级别升级导致回退原版 boot 时无法解锁 /data。刷入原版官方 boot 时 zip 还会自动把原版 boot 备份到 Download/boot-stock_a.img（或 _b）。
+        **先将重要数据和与当前 ROM 匹配的原厂 boot.img 另存到手机以外。** 安装脚本检查一加 13 设备标识、SM8750 和槽位，写入前将当前 boot 独立保存到 Download/op13-boot_a-时间-随机串/boot.img（或 _b），并逐字节校验。无法确认设备、存储不可用或备份失败时中止。刷前镜像可能已修改，不能据此认定为原厂镜像。
 
-        1. **Kernel Flasher 类工具（推荐）**：手机已有 Root 时，使用 [Kernel Flasher](https://github.com/capntrips/KernelFlasher/releases) 或 [Horizon Kernel Flasher](https://github.com/libxzr/HorizonKernelFlasher/releases) 选择本 Release 的 AnyKernel3 zip 刷入当前槽位并重启。
-        2. **Recovery**：若手机有可用 TWRP，可在 TWRP 中直接刷入 AnyKernel3 zip。
+        AK3 基于当前 boot 替换内核。CI 只在模拟分区上比对重打包参数和 AVB 属性（含 SPL），未验证真机 KeyMint 状态或回退后的数据解密能力。
+
+        1. **Kernel Flasher 类工具**。手机已有 Root 时，使用 [Kernel Flasher](https://github.com/capntrips/KernelFlasher/releases) 或 [Horizon Kernel Flasher](https://github.com/libxzr/HorizonKernelFlasher/releases) 刷入当前槽位。确认安装成功且读回校验通过后再重启。若写入或读回失败，请勿重启，保留备份和日志。
+        2. **Recovery**：仅在设备属性可读取、用户存储已解锁且 Download 可写时使用。检查失败请停止，勿跳过校验。
         3. **首次刷入 / 换 Root 分支注意**：
            - 如果你之前使用的是通过修补 init_boot 注入的 KernelSU LKM（例如上游 test-78~88，或手动修补 init_boot 的内核），**请务必先刷回官方原版 init_boot.img** 再刷本内核，避免 KernelSU 重复加载。
            - 若之前使用 SukiSU Ultra 等第三方管理器，切换到官方 KernelSU 分支后请换装上方对应的管理器 App。
@@ -500,7 +550,7 @@ jobs:
 
         ### 🛟 救砖与日志抓取
 
-        - **回退原版内核**：刷入刷机前备份的官方原版 boot.img（或 zip 自动保存到 Download 目录的 boot-stock_X.img）即可回到 6.6 官方内核，无需清数据。
+        - **回退前**核对目标槽位、ROM 版本、原厂镜像来源及补丁级别。当前 boot 的 SPL 可能已被改动。恢复原厂 boot 也不能保证正常启动或解密 /data。遇到解密失败请停止刷写，保留备份和日志，避免清除数据。
         - **开机异常抓日志**（能进系统时）：
           - adb shell "su -c 'dmesg'" > dmesg.txt
           - adb shell "su -c 'cat /sys/fs/pstore/console-ramoops*'" > last_kernel_log.txt（Power + Volume Up 强制重启进系统后抓取上一次内核的 pstore 日志）
@@ -511,16 +561,38 @@ jobs:
         - **待机耗电略高于 6.6**：息屏电流约 70–90 mA（官方 6.6 约 47 mA），与 6.18 最深睡眠状态未完全进入有关（上游 issue #5，test-98/test-99 已尝试恢复部分 6.6 电源默认值，效果仍在观察）。
         - **内核日志 CoreSight 警告刷屏**：运行中 funnel_runtime_suspend 可能频繁打印 qdss already disabled / qdss already unprepared（上游 issue #5，修复跟进中）。
         - **本仓库不集成 SUSFS**：按仓库定位不提供 SUSFS 开关，环境隐藏主要依赖内核内置的 NoMount + fgetpriority + 对应元模块/隐藏模块方案。
-        - 各源码版本的精确 commit 记录见本 Release 附件 pins.lock 与 kernel.config；完整编译日志与模块列表可在本次 Actions 运行详情页的 Artifacts 中下载（保留 14 天）。
+        - 附件 kernel.config 记录最终内核配置。为兼容部分 ROM，内嵌配置的 CONFIG_IP6_NF_NAT 展示为 n，实际编译值见附件。
+        - module-report.txt 列出打包的厂商模块和 GKI 模块数量及一加 15 回退项。上游启用 op13_modload_tolerate=1，部分加载错误会被记录后按成功返回。打包和模拟刷写通过不能证明真机驱动已成功加载。
+        - perf 调优可能关闭 CFI、内存复制和边界检查等保护。请按需选择，并查看附件 kernel.config 和 pins.lock。
 
         **刷写内核有风险，刷入前请务必备份 boot 分区！**
         EOF
 
-        assets=("$AK3_NAME" "kernel.config" "pins.lock" "ksu-info.txt")
-        [ -f boot-full.img ] && assets+=("boot-full.img") || true
+        (cd release_files && sha256sum -- * > ../SHA256SUMS)
+        printf 'tag=%s\ntitle=%s\nzip=%s\n' "$TAG" "$TITLE" "$AK3_NAME" >> "$GITHUB_OUTPUT"
 
+    - name: 创建 Release 并上传刷机包
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ steps.notes.outputs.tag }}
+        TITLE: ${{ steps.notes.outputs.title }}
+        AK3_NAME: ${{ steps.notes.outputs.zip }}
+        INPUT_UP_REF: ${{ inputs.upstream_ref }}
+        INPUT_SUFFIX: ${{ inputs.kernel_suffix }}
+      run: |
+        set -euo pipefail
+        assets=("release_files/$AK3_NAME" release_files/kernel.config release_files/pins.lock release_files/ksu-info.txt release_files/module-report.txt SHA256SUMS)
+        if [[ "$RELEASE_BOOT_IMG" = 1 ]]; then assets+=(release_files/boot-full.img); fi
+        flags=()
+        if [[ -n "$INPUT_UP_REF" || -n "$INPUT_SUFFIX" || "$OP13_KSU_TYPE" != ksu ||
+              "$OP13_DROIDSPACES" != false || "$OP13_BBG" != 1 || "$OP13_PERF" != 1 ||
+              "$OP13_MEMCOMP" = 1 || "$OP13_LOGGER" = 1 || "$RELEASE_BOOT_IMG" = 1 ]]; then
+          flags+=(--prerelease --latest=false)
+        fi
         gh release create "$TAG" \
-          --repo "${{ github.repository }}" \
+          "${flags[@]}" \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
           --title "$TITLE" \
           --notes-file release_notes.md \
           "${assets[@]}"

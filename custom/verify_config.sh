@@ -5,7 +5,7 @@
 # Args: $1 = kernel src dir (C), $2 = kernel out dir (O)
 set -euo pipefail
 
-C=${1:?"verify_config: C not given"}
+: "${1:?verify_config: C not given}"
 O=${2:?"verify_config: O not given"}
 K="$O/.config"
 
@@ -43,8 +43,8 @@ if [ "$DSS" != "false" ]; then
   need '^CONFIG_POSIX_MQUEUE=y$' "CONFIG_POSIX_MQUEUE=y"
   need '^CONFIG_NTSYNC=[ym]' "CONFIG_NTSYNC enabled"
   if [ "$DSS" = "extend" ]; then
-    need '^CONFIG_DRM_LINDROID_EVDI=[ym]' "CONFIG_DRM_LINDROID_EVDI enabled"
-    need '^CONFIG_BT_HCIVHCI=[ym]' "CONFIG_BT_HCIVHCI enabled"
+    need '^CONFIG_DRM_LINDROID_EVDI=y$' "CONFIG_DRM_LINDROID_EVDI built in"
+    need '^CONFIG_BT_HCIVHCI=m$' "CONFIG_BT_HCIVHCI built as hci_vhci.ko"
   fi
 fi
 

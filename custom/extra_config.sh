@@ -29,7 +29,7 @@ if [ "$DSS" != "false" ]; then
   "${S[@]}" -e PID_NS -e IPC_NS -e USER_NS -e SYSVIPC -e SYSVIPC_SYSCTL \
     -e POSIX_MQUEUE -e NAMESPACES -e UTS_NS -e NET_NS -e NTSYNC
   if [ "$DSS" = "extend" ]; then
-    "${S[@]}" -e DRM_LINDROID_EVDI -d DRM_LINDROID_EVDI_KUNIT_TEST -e BT_HCIVHCI
+    "${S[@]}" -e DRM_LINDROID_EVDI -d DRM_LINDROID_EVDI_KUNIT_TEST -m BT_HCIVHCI
   fi
 fi
 
